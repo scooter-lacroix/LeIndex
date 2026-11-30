@@ -97,7 +97,7 @@ impl SearchEngine {
     /// implies storage; gating on `storage` keeps cli symbols out of `search`).
     pub(crate) fn restore_from_search_snapshot(
         &mut self,
-        mut snapshot: SearchSnapshot,
+        snapshot: SearchSnapshot,
         tfidf_mmap: Arc<dyn PersistedVectorRows>,
         neural_mmap: Option<Arc<MmapEmbeddingIndex>>,
         neural_tier_mmaps: Vec<Arc<MmapEmbeddingIndex>>,
@@ -111,12 +111,7 @@ impl SearchEngine {
             neural_mmap.as_ref(),
             expected_neural_dim,
         )?;
-        let nodes = hydrate_snapshot_nodes(&snapshot, tfidf_mmap.as_ref())?;
-        let per_node: Vec<Vec<u32>> = snapshot
-            .nodes
-            .iter_mut()
-            .map(|node| std::mem::take(&mut node.token_ids))
-            .collect();
+        let (nodes, per_node) = hydrate_snapshot_nodes(snapshot.nodes, tfidf_mmap.as_ref())?;
 
         let preserved_neural_weight = self.neural_weight;
         let preserved_fragment_enabled = self.fragment_index_enabled;
@@ -407,26 +402,27 @@ fn validate_snapshot_shape(
     Ok(())
 }
 
-/// Build hydrated `NodeInfo` rows from the snapshot, skipping any node that
-/// lacks a TF-IDF mmap row. Errors if any node is missing its embedding
-/// (a structural inconsistency — the snapshot would be unusable).
+/// Move owned metadata and token IDs into the staged engine. Any missing
+/// TF-IDF row makes the snapshot unusable; do not install a partial index.
 fn hydrate_snapshot_nodes(
-    snapshot: &SearchSnapshot,
+    snapshot_nodes: Vec<SearchSnapshotNode>,
     tfidf_mmap: &dyn PersistedVectorRows,
-) -> Result<Vec<NodeInfo>, String> {
-    let mut nodes = Vec::with_capacity(snapshot.nodes.len());
+) -> Result<(Vec<NodeInfo>, Vec<Vec<u32>>), String> {
+    let mut nodes = Vec::with_capacity(snapshot_nodes.len());
+    let mut token_ids = Vec::with_capacity(snapshot_nodes.len());
     let mut missing_tfidf = 0usize;
-    for snap in &snapshot.nodes {
+    for snap in snapshot_nodes {
         if tfidf_mmap.find_node_row(&snap.node_id).is_none() {
             missing_tfidf += 1;
             continue;
         }
 
+        token_ids.push(snap.token_ids);
         nodes.push(NodeInfo {
-            node_id: snap.node_id.clone(),
-            file_path: snap.file_path.clone(),
-            symbol_name: snap.symbol_name.clone(),
-            language: snap.language.clone(),
+            node_id: snap.node_id,
+            file_path: snap.file_path,
+            symbol_name: snap.symbol_name,
+            language: snap.language,
             content: String::new(),
             byte_range: snap.byte_range,
             // Base vectors remain in the mmap-backed vector index below;
@@ -434,7 +430,7 @@ fn hydrate_snapshot_nodes(
             tfidf_embedding: Vec::new(),
             neural_embedding: None,
             complexity: snap.complexity,
-            signature: snap.signature.clone(),
+            signature: snap.signature,
             pre_tokenized: None,
         });
     }
@@ -444,5 +440,9 @@ fn hydrate_snapshot_nodes(
             missing_tfidf
         ));
     }
-    Ok(nodes)
+    Ok((nodes, token_ids))
 }
+
+#[cfg(test)]
+#[path = "snapshot_test.rs"]
+mod tests;

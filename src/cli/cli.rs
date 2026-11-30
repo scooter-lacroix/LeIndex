@@ -701,6 +701,9 @@ fn cmd_search_impl(
     if std::env::var_os("LEINDEX_CLI_SHUTDOWN_DAEMON").is_some() {
         leindex.shutdown_daemon();
     }
+    // Results own their data; release the graph, read lease and caches before
+    // allocating the JSON and rendered output in this one-shot process.
+    drop(leindex);
 
     if results.is_empty() {
         println!("No results found for: {}", query);

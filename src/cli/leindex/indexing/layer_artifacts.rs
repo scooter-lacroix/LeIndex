@@ -2,16 +2,16 @@
 //! layers instead of from a per-generation file mirror.
 //!
 //! The legacy decoders (`load_snapshot_engine` and the `try_load_*` family)
-//! read fixed file names from a directory. Rather than fork them, the layers
-//! are materialized under those names into the snapshot's own temp directory,
-//! so the generation read path runs the *same* decode and freshness checks as
-//! the mutable-root path:
+//! read fixed file names from a directory. Compatibility artifacts are
+//! materialized under those names in a private temp directory. Search
+//! metadata is decoded once here, then passed to the same restore and
+//! freshness checks as the mutable-root path:
 //!
 //! - `Search` / `Embedder` layers are the verbatim `search_snapshot.bin` /
 //!   `tfidf_embedder.bin` bytes.
 //! - `Tfidf` is sparse `(doc, term, value)` keyed by the Pdg layer's node
-//!   order; it is densified back into the `LIEE` matrix, zero-filling the
-//!   all-zero documents the encoder omitted (lossless: only `0.0` is dropped).
+//!   order. A lexical-only generation keeps those rows mapped directly;
+//!   compatibility restore densifies them into the `LIEE` matrix.
 //! - `Neural` carries a per-row node-id table; rows are re-keyed by node id.
 //! - `Fragments` is the `LIDX-FRG1` bundle of the four fragment artifacts.
 
@@ -31,13 +31,19 @@ use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader, Tfidf
 /// Written last: its presence means the materialization completed.
 const COMPLETION_MARKER: &str = "search_snapshot.bin";
 
-/// Materialize the search layers of `snapshot` into
-/// [`GenerationSnapshot::artifact_dir`]. Idempotent. A generation that lacks
-/// the `Search` or `Embedder` layer (docs-only or pre-layer store) writes
-/// nothing, which leaves hydration on its rebuild-from-graph path.
+/// Search metadata from the verified CAS payload and any directly leased
+/// vector rows; dense/neural/fragment compatibility files remain on disk.
+pub(super) struct MaterializedSearch {
+    pub(super) snapshot: SearchSnapshot,
+    pub(super) sparse_tfidf: Option<SparseTfidfRows>,
+}
+
+/// Materialize compatibility files in [`GenerationSnapshot::artifact_dir`]
+/// and return the decoded search metadata. A generation missing Search or
+/// Embedder layers writes nothing, leaving the rebuild-from-graph path intact.
 pub(super) fn materialize_search_artifacts(
     snapshot: &mut GenerationSnapshot,
-) -> Result<Option<SparseTfidfRows>> {
+) -> Result<Option<MaterializedSearch>> {
     let dir = snapshot.artifact_dir().to_path_buf();
     let (Some(search), Some(embedder)) = (
         snapshot.layer_bytes(LayerKind::Search)?,
@@ -72,7 +78,10 @@ pub(super) fn materialize_search_artifacts(
         nodes = parsed.indexed_nodes,
         "Materialized search artifacts from generation layers"
     );
-    Ok(sparse_rows)
+    Ok(Some(MaterializedSearch {
+        snapshot: parsed,
+        sparse_tfidf: sparse_rows,
+    }))
 }
 
 fn use_native_tfidf(snapshot: &GenerationSnapshot) -> bool {

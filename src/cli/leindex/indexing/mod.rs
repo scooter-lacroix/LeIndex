@@ -1665,17 +1665,17 @@ impl LeIndex {
         })?;
         let generation_db = crate::storage::schema::Storage::open_readonly(snapshot.db_path())?;
         // Artifact path points at the snapshot's temp dir. The Search /
-        // Embedder / Tfidf / Neural / Fragments layers are materialized there
-        // from CAS (D2) so the SAME decoders and freshness checks as the
-        // mutable-root path restore the engine; if that fails or a layer is
+        // Embedder / Tfidf / Neural / Fragments layers come from CAS (D2).
+        // Reuse the decoded Search metadata and the same engine validation
+        // as the mutable-root path; if it fails or a layer is
         // absent, hydration takes the rebuild path. `persist_artifacts` stays
         // false — the generation read path never writes legacy artifacts back
         // into the store.
-        let sparse_tfidf = if pdg_only {
+        let materialized = if pdg_only {
             None
         } else {
             match layer_artifacts::materialize_search_artifacts(&mut snapshot) {
-                Ok(rows) => rows,
+                Ok(search) => search,
                 Err(error) => {
                     warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
                     None
@@ -1712,7 +1712,7 @@ impl LeIndex {
             Some(&generation_db),
             artifact_path,
             prebuilt_pdg,
-            sparse_tfidf,
+            materialized,
         )?;
         self.hydrated_generation
             .store(snapshot.generation(), std::sync::atomic::Ordering::Release);

@@ -129,6 +129,18 @@ fn test_gc_does_not_delete_blob_leased_after_reload() {
     assert!(!gc.exists(&h));
 }
 
+#[test]
+fn get_strips_only_the_frame_header_for_all_payload_sizes() {
+    let dir = tempdir().expect("tempdir");
+    let store = CasStore::open(dir.path()).expect("open");
+    let payload: Vec<u8> = (0..=u8::MAX).cycle().take(256 * 1024).collect();
+    for size in [0, 1, super::blob::BLOB_HEADER_LEN, payload.len()] {
+        let expected = &payload[..size];
+        let hash = store.put(expected).expect("put");
+        assert_eq!(store.get(&hash).expect("get"), expected);
+    }
+}
+
 // -------- VAL-CAS-003: hash determinism across stores --------
 
 #[test]

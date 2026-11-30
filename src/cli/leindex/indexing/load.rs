@@ -2,9 +2,10 @@
 //! snapshot, or rebuild it from the PDG, then finalize neural/persist state.
 //! Extracted from the main indexing module to keep it under the line-count gate.
 
+use super::layer_artifacts::MaterializedSearch;
 use crate::cli::index_builder;
 use crate::cli::leindex::LeIndex;
-use crate::search::search::{PersistedVectorRows, SparseTfidfRows};
+use crate::search::search::PersistedVectorRows;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -26,13 +27,13 @@ struct RestoredEngine {
 }
 
 impl LeIndex {
-    pub(crate) fn load_from_storage_inner_at(
+    pub(super) fn load_from_storage_inner_at(
         &mut self,
         pdg_only: bool,
         storage_override: Option<&crate::storage::schema::Storage>,
         artifact_path: std::path::PathBuf,
         prebuilt_pdg: Option<crate::graph::pdg::ProgramDependenceGraph>,
-        sparse_tfidf: Option<SparseTfidfRows>,
+        mut materialized: Option<MaterializedSearch>,
     ) -> Result<()> {
         crate::cli::mcp::request_meta::PROJECT_HYDRATIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -49,9 +50,14 @@ impl LeIndex {
             (Ok(pdg), None)
         } else {
             std::thread::scope(|scope| {
-                let restoring = (!pdg_only && sparse_tfidf.is_none()).then(|| {
+                let parallel_restore = !pdg_only
+                    && materialized
+                        .as_ref()
+                        .is_none_or(|search| search.sparse_tfidf.is_none());
+                let restoring = parallel_restore.then(|| {
                     let path = artifact_path.clone();
-                    scope.spawn(move || Self::load_snapshot_engine(&path, None))
+                    let ready = materialized.take();
+                    scope.spawn(move || Self::load_snapshot_engine(&path, ready))
                 });
                 let storage = storage_override.unwrap_or(&self.storage);
                 let pdg_loaded = crate::storage::pdg_store::load_pdg(storage, &self.project_id);
@@ -91,7 +97,7 @@ impl LeIndex {
         }
 
         let prepared =
-            prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path, sparse_tfidf));
+            prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path, materialized));
         self.hydrate_search_after_pdg_with(pdg, artifact_path, prepared)
     }
 
@@ -167,7 +173,7 @@ impl LeIndex {
     /// the result against the graph afterwards.
     fn load_snapshot_engine(
         artifact_path: &std::path::Path,
-        sparse_tfidf: Option<SparseTfidfRows>,
+        materialized: Option<MaterializedSearch>,
     ) -> PreparedEngine {
         let persisted_embedder =
             index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
@@ -180,7 +186,7 @@ impl LeIndex {
             artifact_path,
             persisted_embedder.as_ref(),
             &config,
-            sparse_tfidf,
+            materialized,
         );
         PreparedEngine {
             persisted_embedder,
@@ -192,9 +198,15 @@ impl LeIndex {
         artifact_path: &std::path::Path,
         persisted_embedder: Option<&index_builder::TfIdfEmbedder>,
         config: &crate::config::LeIndexConfig,
-        sparse_tfidf: Option<SparseTfidfRows>,
+        materialized: Option<MaterializedSearch>,
     ) -> Option<RestoredEngine> {
-        let snapshot = index_builder::try_load_search_snapshot_from_storage(artifact_path)?;
+        let (snapshot, sparse_tfidf) = match materialized {
+            Some(search) => (search.snapshot, search.sparse_tfidf),
+            None => (
+                index_builder::try_load_search_snapshot_from_storage(artifact_path)?,
+                None,
+            ),
+        };
         let tfidf_rows: Arc<dyn PersistedVectorRows> = match sparse_tfidf {
             Some(rows) => Arc::new(rows),
             None => Arc::new(index_builder::try_load_mmap_embeddings_from_storage(
@@ -1003,6 +1015,58 @@ mod tests {
         .expect("neural mmap");
         index_builder::persist_search_snapshot(&engine, project, 1, 0, "fixture".into())
             .expect("snapshot");
+    }
+
+    #[test]
+    fn test_decoded_search_restores_without_rereading_compatibility_marker() {
+        use crate::search::{ranking::QueryType, search::SearchQuery};
+
+        let project = tempfile::tempdir().expect("snapshot fixture");
+        persist_fixture(project.path(), 768);
+        let dir = project.path().join(".leindex");
+        let search = index_builder::try_load_search_snapshot_from_storage(&dir).unwrap();
+        let config = crate::config::LeIndexConfig::default();
+        let tfidf =
+            index_builder::TfIdfEmbedder::build(&[("sample.rs".into(), "fn sample() {}".into())]);
+        let mut legacy = LeIndex::restore_engine_from_snapshot(&dir, Some(&tfidf), &config, None)
+            .expect("legacy restore uses the compatibility marker");
+
+        std::fs::remove_file(dir.join("search_snapshot.bin")).unwrap();
+        assert!(LeIndex::restore_engine_from_snapshot(&dir, Some(&tfidf), &config, None).is_none());
+        let mut reused = LeIndex::restore_engine_from_snapshot(
+            &dir,
+            Some(&tfidf),
+            &config,
+            Some(MaterializedSearch {
+                snapshot: search,
+                sparse_tfidf: None,
+            }),
+        )
+        .expect("validated metadata is already in memory; no marker read is needed");
+
+        assert_eq!(legacy.indexed_count, reused.indexed_count);
+        assert_eq!(
+            legacy.engine.collect_neural_embeddings(),
+            reused.engine.collect_neural_embeddings()
+        );
+        let query = SearchQuery {
+            query: "sample".into(),
+            top_k: 1,
+            token_budget: None,
+            semantic: false,
+            expand_context: false,
+            query_embedding: None,
+            query_neural_embedding: None,
+            threshold: None,
+            query_type: Some(QueryType::Exact),
+        };
+        let expected = legacy.engine.search(query.clone()).unwrap();
+        let results = reused.engine.search(query).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            bincode::serialize(&results).unwrap(),
+            bincode::serialize(&expected).unwrap()
+        );
     }
 
     #[test]

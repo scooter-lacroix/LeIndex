@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blob::{encode_blob, extract_payload, fsync_file, hash_to_hex, validate_blob};
+use blob::{BLOB_HEADER_LEN, encode_blob, fsync_file, hash_to_hex, validate_blob};
 use refs::{JsonSidecarStore, RefcountStore, Result};
 
 pub use blob::BadBlob;
@@ -65,12 +65,6 @@ impl CasStore {
         &self.root
     }
 
-    /// Directory path for a given hash's two-hex prefix.
-    fn prefix_dir(&self, hash: &[u8; 32]) -> PathBuf {
-        let hex = hash_to_hex(hash);
-        self.root.join(&hex[0..2])
-    }
-
     /// Final blob path for `hash`: `<root>/<hh>/<hash>`.
     ///
     /// The file at this path is the full CAS frame (`LIDX-BLB1` header +
@@ -78,7 +72,7 @@ impl CasStore {
     /// the payload into heap.
     pub fn blob_path(&self, hash: &[u8; 32]) -> PathBuf {
         let hex = hash_to_hex(hash);
-        self.prefix_dir(hash).join(&hex)
+        self.root.join(&hex[..2]).join(&hex)
     }
 
     /// Staging partial path: `<root>/.staging/<hash>.<pid>.<seq>.partial`.
@@ -159,9 +153,13 @@ impl CasStore {
         if !path.exists() {
             return Err(CasError::NotFound);
         }
-        let bytes = fs::read(&path)?;
-        let (payload, _) = extract_payload(&bytes).map_err(CasError::BadBlob)?;
-        Ok(payload.to_vec())
+        let mut bytes = fs::read(&path)?;
+        validate_blob(&bytes).map_err(CasError::BadBlob)?;
+        // Return the same allocation rather than keeping an entire second
+        // blob resident while copying the payload out of the validated frame.
+        bytes.copy_within(BLOB_HEADER_LEN.., 0);
+        bytes.truncate(bytes.len() - BLOB_HEADER_LEN);
+        Ok(bytes)
     }
 
     /// Validate `hash` on disk without reading the payload into a new
