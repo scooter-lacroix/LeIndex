@@ -18,3 +18,10 @@ The 10% regression tolerance, absolute ceiling, and all other phase
 baselines are unchanged. Do not regenerate all baselines for a change to a
 single workload; extract only the corrected phase from the reference
 binary's measurement report.
+
+In the matched validation pair, the prior candidate measured 61,620 KiB,
+6.7% below the historical release. The selected default release build then
+passed all 21 phases in the corrected observer: contention was 58,864 KiB
+with 39 verified searches per client, and cold search was 16,596 KiB
+against its unchanged 17,789 KiB limit. These are local measurements.
+Hosted CI must still verify the candidate; it is not a baseline input.
