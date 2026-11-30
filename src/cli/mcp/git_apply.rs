@@ -16,23 +16,18 @@
 //!   rejections included — are surfaced verbatim, bounded, with a truncation
 //!   count.
 //!
-//! Staging guardrails (bulk adds only — paths named explicitly are always
-//! staged but warned about): files under a directory path that look like
-//! secrets or runtime artefacts are EXCLUDED and listed, unless
-//! `allow_sensitive: true`.
+//! Bulk staging guardrails are shared with the planner through
+//! [`super::git_apply_staging`].
 
-// The process-execution half of this module now lives in `git_apply_exec`
-// (this file passed the 2000-line limit).
 use super::git_apply_exec::{
     MutationOutput, git_command_sync, run_mutation, run_mutation_with_env,
 };
+use super::git_apply_staging::{StagingOutcome, add_argv, staging_outcome_async};
 use super::git_diff_handler::MAX_DIFF_BYTES;
 use super::git_handler::{argument_warnings_for, plan_argv_for, preview_token};
-use super::helpers::validate_file_within_project;
 use super::protocol::JsonRpcError;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Operations the `confirm: true` shortcut may apply without a prior plan.
 /// `pub(crate)`: the git_handler test pins the plan hint to exactly this set.
@@ -40,637 +35,6 @@ pub(crate) const SAFE_TO_CONFIRM: [&str; 3] = ["add", "commit", "push"];
 
 /// Operations that only a prior plan's token may apply.
 const TOKEN_ONLY: [&str; 5] = ["checkout", "stash", "tag", "merge", "rebase"];
-
-/// Deadline for the `check-ignore` probe. It is a rules lookup, not a tree
-/// walk, so it is fast; the deadline exists so a wedged git cannot hang a
-/// staging request with no timeout running at all.
-const IGNORE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-
-// ---------------------------------------------------------------------------
-// Staging guardrails
-// ---------------------------------------------------------------------------
-
-/// What a bulk `add` will stage, and what it deliberately will not.
-///
-/// `staged` is the exact path list the mutation argv is built from, so the
-/// plan's "what will be staged" claim and the executor's behaviour cannot
-/// drift. Deterministic on a fixed tree: identical inputs yield the same
-/// sorted list, which is what makes token binding over the rebuilt argv work.
-pub(crate) struct StagingOutcome {
-    /// Paths the `git add` argv carries (post-exclusion, sorted, deduped).
-    pub staged: Vec<String>,
-    /// (path, reason) for directory-discovered files that were NOT staged.
-    pub excluded: Vec<(String, &'static str)>,
-    /// Human-readable warnings: secrets named explicitly, oversized and
-    /// binary files, and anything excluded.
-    pub warnings: Vec<String>,
-}
-
-/// Files whose names look like secrets.
-///
-/// basename patterns: `.env*`, `*.pem`, `*id_rsa*`, `*.key`,
-/// `credentials*.json`, and anything with `secret` in the name; anything
-/// under a `credentials`/`secrets` directory is also treated as one
-/// (`credentials/google.json` is a secret even though its basename is not).
-fn is_secret_path(relative: &str) -> bool {
-    let path = Path::new(relative);
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    let basename_looks_secret = lower.starts_with(".env")
-        || lower.ends_with(".pem")
-        || lower.contains("id_rsa")
-        || lower.ends_with(".key")
-        || lower.contains("secret")
-        || (lower.starts_with("credentials") && lower.ends_with(".json"));
-    basename_looks_secret
-        || path.components().rev().skip(1).any(|component| {
-            component.as_os_str().to_str().is_some_and(|c| {
-                c.eq_ignore_ascii_case("credentials") || c.eq_ignore_ascii_case("secrets")
-            })
-        })
-}
-
-/// Runtime/generated artefacts the brief names for this workspace.
-fn is_runtime_artifact(relative: &str) -> bool {
-    let path = Path::new(relative);
-    if path.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some("target")
-                | Some("node_modules")
-                | Some("selection.json")
-                | Some("initializer.json")
-        )
-    }) {
-        return true;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    // The operation lock file is named `lock` (the parent dir is the
-    // operation id, e.g. `.maestro/operations/1-lock/lock`).
-    (relative.starts_with(".maestro/operations/") && (lower == "lock" || lower.ends_with(".lock")))
-        || lower.ends_with(".log")
-}
-
-/// Whether the first bytes of a file look binary (NUL byte in 8 KiB).
-fn looks_binary(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    use std::io::Read;
-    let mut head = [0u8; 8192];
-    let read = file.read(&mut head).unwrap_or(0);
-    head[..read].contains(&0)
-}
-
-/// Normalise `raw` to a forward-slash project-relative path without
-/// consulting the filesystem (so it works for files that no longer exist):
-/// strips `./`, collapses `.` segments and rejects `..` by returning the
-/// raw text unchanged for the caller to reject.
-fn lexical_relative(raw: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for segment in raw.split(['/', '\\']) {
-        match segment {
-            "" | "." => {}
-            ".." => return raw.to_string(),
-            other => out.push(other),
-        }
-    }
-    out.join("/")
-}
-
-/// Paths among `candidates` that git's ignore rules match.
-///
-/// `git status --porcelain=v2` reports ignored entries only when `--ignored`
-/// is passed, and the shared status call does not pass it — so
-/// `GitStatus::ignored` is empty in practice and filtering on it silently
-/// filtered nothing (round-8 review, id 4691119051). Asking git directly is
-/// exact and cheap: `check-ignore` answers from the rules alone, without
-/// walking the worktree. It also skips TRACKED files by design, which is what
-/// we want — a tracked file that matches an ignore pattern (`app.log` under
-/// `*.log`) stages fine and must not be dropped from the argv.
-///
-/// Both directions are NUL-delimited, so a path containing a newline cannot be
-/// read as two records. Exit 1 means "none of these are ignored" — a normal
-/// answer, not a failure. Any other non-zero exit yields an empty set: the
-/// bulk add then proceeds un-filtered, which is the pre-fix behaviour, instead
-/// of failing the whole add because the ignore query itself broke.
-/// Paths among `candidates` that git's ignore rules match.
-///
-/// `Err` means the ignore answer is UNKNOWN (git failed, or timed out): the
-/// caller must refuse the staging request rather than proceed un-filtered.
-/// Treating an unknown as "nothing is ignored" was itself a hole — it let a
-/// broken probe stage exactly the files the filter exists to exclude.
-///
-/// Both directions are pumped CONCURRENTLY under one deadline (CodeRabbit
-/// round 10, id 4697090116): `check-ignore` writes matches to stdout while it
-/// is still reading stdin, so writing a multi-hundred-KB payload to
-/// completion before reading stdout deadlocks once both pipes fill — and it
-/// deadlocks BEFORE any timeout would start.
-///
-/// NUL-delimited both ways, so a path containing a newline cannot be read as
-/// two records. Exit 1 means "none of these are ignored" — a normal answer.
-/// Feed `payload` to `stdin` and drain `stdout` CONCURRENTLY, then wait out the
-/// child under one deadline.
-///
-/// Both directions must run at once: a single thread writing while the child
-/// fills its stdout pipe would deadlock. Both threads therefore REPORT their
-/// result (CodeRabbit round 11, id 4698955155) instead of discarding it — a
-/// partial reply must never look like "nothing is ignored".
-///
-/// A wedged git is killed and the request refused: an unknown ignore answer
-/// must never stage anything.
-fn run_check_ignore(
-    mut child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
-    stdout_pipe: Option<std::process::ChildStdout>,
-    payload: Vec<u8>,
-) -> Result<String, JsonRpcError> {
-    // Dropping the handle closes stdin -> `check-ignore` sees EOF and exits.
-    // The reply is read uncapped: it is bounded by the request (one record per
-    // ignored candidate), and capping it would silently drop ignored paths and
-    // then stage them.
-    let feeder = std::thread::spawn(move || {
-        use std::io::Write;
-        if let Some(mut input) = stdin {
-            let mut payload = &payload[..];
-            std::io::copy(&mut payload, &mut input)?;
-            input.flush()?;
-        }
-        Ok::<(), std::io::Error>(())
-    });
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            pipe.read_to_end(&mut buf)?;
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    });
-
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < IGNORE_QUERY_TIMEOUT => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(JsonRpcError::internal_error(
-                    "git check-ignore exceeded its deadline; the staging request was \
-                     refused because the ignore answer is unknown"
-                        .to_string(),
-                ));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(JsonRpcError::internal_error(format!(
-                    "git check-ignore wait failed: {error}"
-                )));
-            }
-        }
-    };
-    let _ = feeder.join();
-    let stdout: String = match reader.join() {
-        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-        Ok(Err(error)) => {
-            return Err(JsonRpcError::internal_error(format!(
-                "reading git check-ignore's reply failed ({error}); the staging request \
-                 was refused because the ignore answer is incomplete"
-            )));
-        }
-        Err(_) => {
-            return Err(JsonRpcError::internal_error(
-                "git check-ignore's reply could not be read; the staging request was \
-                 refused because the ignore answer is unknown"
-                    .to_string(),
-            ));
-        }
-    };
-
-    // Exit 1 is a normal answer ("none of these are ignored"), not a failure.
-    if !status.success() && status.code() != Some(1) {
-        return Err(JsonRpcError::internal_error(format!(
-            "git check-ignore failed ({}); the staging request was refused because the \
-             ignore answer is unknown",
-            status.code().unwrap_or(-1)
-        )));
-    }
-    Ok(stdout)
-}
-
-fn ignored_paths(
-    root: &Path,
-    candidates: &[String],
-) -> Result<std::collections::BTreeSet<String>, JsonRpcError> {
-    let mut ignored = std::collections::BTreeSet::new();
-    if candidates.is_empty() {
-        return Ok(ignored);
-    }
-    let mut payload = Vec::new();
-    for candidate in candidates {
-        payload.extend_from_slice(candidate.as_bytes());
-        payload.push(0);
-    }
-    // The spawn uses the SAME scrubbed builder as every other git child, so an
-    // inherited GIT_DIR/GIT_WORK_TREE cannot redirect the probe.
-    let mut command = git_command_sync(root);
-    command
-        .args(["check-ignore", "-z", "--stdin"])
-        // stdin MUST be piped: `check-ignore --stdin` blocks reading it until
-        // EOF. Without this the child inherited a null/terminal stdin, the
-        // feeder thread had nothing to write to, and every staging call sat
-        // for the full deadline before failing.
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().map_err(|error| {
-        JsonRpcError::internal_error(format!("failed to spawn git check-ignore: {error}"))
-    })?;
-    let stdin = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stdout = run_check_ignore(child, stdin, stdout_pipe, payload)?;
-    for record in stdout.as_bytes().split(|byte: &u8| *byte == 0) {
-        if let Ok(text) = std::str::from_utf8(record)
-            && !text.is_empty()
-        {
-            ignored.insert(text.replace('\\', "/"));
-        }
-    }
-    Ok(ignored)
-}
-
-/// Expand the requested `paths` into concrete files.
-///
-/// Directories are walked (`.git` and build-output directories skipped)
-/// with a hard entry budget, so a caller pointing at the repo root cannot
-/// blow the response; the skipped remainder is returned for the warning.
-fn expand_paths(
-    root: &Path,
-    requested: &[String],
-) -> Result<(Vec<String>, usize, Vec<String>, bool), JsonRpcError> {
-    const MAX_DISCOVERED: usize = 2_000;
-
-    let mut files = Vec::new();
-    let mut skipped = 0usize;
-    // Set when the walk stops on its BUDGET or DEPTH limit instead of
-    // exhausting the tree. `skipped` counts files it saw and dropped; a
-    // subtree it never entered contributes nothing, so without this flag the
-    // response could claim a complete bulk add that was actually partial
-    // (CodeRabbit round 8, id 4691119046).
-    let mut incomplete = false;
-    let mut dirs = Vec::new();
-    for raw in requested {
-        let absolute = root.join(raw);
-        if absolute.is_dir() {
-            // A whole-tree request (`.`) is the common bulk case: normalize it
-            // so discovered paths come back project-relative (`f.txt`), not
-            // `./f.txt` — the plan and the exclusion report use these strings.
-            let rel = if raw == "." { "" } else { raw.as_str() };
-            dirs.push((rel.to_string(), absolute));
-        } else {
-            files.push(raw.clone());
-        }
-    }
-    let dir_rels = dirs.iter().map(|(rel, _)| rel.clone()).collect::<Vec<_>>();
-    for (rel, absolute) in &dirs {
-        let mut budget = MAX_DISCOVERED;
-        walk_dir(
-            root,
-            rel,
-            absolute,
-            0,
-            &mut files,
-            &mut skipped,
-            &mut budget,
-            &mut incomplete,
-        )?;
-    }
-    // Bulk discovery must not hand git the name of an IGNORED file: `git add`
-    // rejects an explicitly named ignored path ("Use -f if you really want to
-    // add it"), so an ordinary `paths:["."]` failed outright, and any file it
-    // had already staged stayed staged (CodeRabbit round 8, id 4691119051).
-    // Git's own ignore rules know exactly which files those are; the status
-    // dump does NOT (it omits ignored entries unless `--ignored` is passed),
-    // so the filter asks the rules directly.
-    if !dirs.is_empty() {
-        let ignored = ignored_paths(root, &files)?;
-        files.retain(|file| !ignored.contains(&lexical_relative(file)));
-        // The filesystem walk can only see files that exist. A tracked file
-        // deleted from the worktree is invisible to it, so a bulk
-        // `paths:["."]` used to stage every surviving change and silently leave
-        // the deletions unstaged. Git's own inventory knows about them.
-        if let Ok(status) = crate::cli::git::status(root) {
-            for deleted in &status.deleted {
-                let rel = deleted.to_string_lossy().replace('\\', "/");
-                let under_requested_dir = dirs.iter().any(|(dir, _)| {
-                    dir.is_empty() || rel.starts_with(&format!("{dir}/")) || &rel == dir
-                });
-                if under_requested_dir {
-                    files.push(rel);
-                }
-            }
-        }
-    }
-    files.sort();
-    files.dedup();
-    Ok((files, skipped, dir_rels, incomplete))
-}
-
-/// Recursive worker for [`expand_paths`]. `budget` is shared per directory
-/// request; when it runs out the walk stops, `skipped` counts the rest and
-/// `incomplete` is set.
-#[allow(clippy::too_many_arguments)]
-fn walk_dir(
-    root: &Path,
-    rel: &str,
-    absolute: &Path,
-    depth: usize,
-    files: &mut Vec<String>,
-    skipped: &mut usize,
-    budget: &mut usize,
-    incomplete: &mut bool,
-) -> Result<(), JsonRpcError> {
-    const SKIP_DIR_NAMES: [&str; 2] = [".git", "node_modules"];
-    if depth > 16 || *budget == 0 {
-        *incomplete = true;
-        return Ok(());
-    }
-    let entries = std::fs::read_dir(absolute).map_err(|error| {
-        JsonRpcError::invalid_params(format!("cannot read directory '{rel}': {error}"))
-    })?;
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let name = name.to_string_lossy().into_owned();
-        let child_rel = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        let child_abs = root.join(&child_rel);
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            // `target/` stays out of discovery entirely (walk cost), but is
-            // still reported by the caller's own explicit-path check.
-            if SKIP_DIR_NAMES.contains(&name.as_str()) || name == "target" {
-                continue;
-            }
-            walk_dir(
-                root,
-                &child_rel,
-                &child_abs,
-                depth + 1,
-                files,
-                skipped,
-                budget,
-                incomplete,
-            )?;
-        } else if *budget > 0 {
-            *budget -= 1;
-            files.push(child_rel);
-        } else {
-            *skipped += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Build the staging report for `action=add`.
-///
-/// Classification per expanded file:
-/// * secret/runtime found under a DIRECTORY path — excluded from the argv
-///   (and listed) unless `allow_sensitive: true`, in which case it is staged
-///   with a warning;
-/// * secret/runtime named EXPLICITLY — always staged (the caller asked for
-///   exactly this path) with a warning;
-/// * everything else — staged, with warnings for files over 1 MiB and
-///   probable binaries.
-pub(crate) fn staging_outcome(root: &Path, args: &Value) -> Result<StagingOutcome, JsonRpcError> {
-    staging_outcome_inner(root, args)
-}
-
-/// Run staging preparation on a BLOCKING thread (CodeRabbit round 11, id
-/// 4698955145).
-///
-/// `staging_outcome` polls a `check-ignore` child for up to
-/// [`IGNORE_QUERY_TIMEOUT`] and walks the tree synchronously. Called from an
-/// async handler it parks a worker for that whole time, so a handful of
-/// concurrent bulk adds can exhaust the runtime BEFORE the mutation timeout
-/// has even started. The async entry points go through this instead; the
-/// synchronous one stays for the CLI/sync callers and the tests.
-pub(crate) async fn staging_outcome_async(
-    root: &Path,
-    args: &Value,
-) -> Result<StagingOutcome, JsonRpcError> {
-    let root = root.to_path_buf();
-    let args = args.clone();
-    tokio::task::spawn_blocking(move || staging_outcome_inner(&root, &args))
-        .await
-        .map_err(|error| {
-            JsonRpcError::internal_error(format!("staging preparation failed: {error}"))
-        })?
-}
-
-/// Resolve the requested `paths` into the list to stage, refusing anything
-/// outside the project.
-///
-/// Tracked files deleted from the worktree are stageable (`git add` records the
-/// removal) but no longer exist on disk, so the canonicalizing containment
-/// check cannot resolve them. They are accepted when git reports them deleted
-/// AND their lexical, normalised form stays inside the project — a deletion can
-/// never escape the root it is reported relative to.
-fn requested_paths(root: &Path, args: &Value) -> Result<Vec<String>, JsonRpcError> {
-    let paths = args.get("paths").and_then(Value::as_array).ok_or_else(|| {
-        JsonRpcError::invalid_params_with_suggestion(
-            "git add requires a non-empty 'paths' array".to_string(),
-            "Provide paths: project-relative files to stage".to_string(),
-        )
-    })?;
-    let deleted: std::collections::BTreeSet<String> = crate::cli::git::status(root)
-        .map(|status| {
-            status
-                .deleted
-                .iter()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut requested = Vec::new();
-    for path in paths {
-        let raw = path.as_str().unwrap_or_default();
-        if validate_file_within_project(raw, root).is_err()
-            && !deleted.contains(&lexical_relative(raw))
-        {
-            return Err(JsonRpcError::invalid_params_with_suggestion(
-                format!("'{raw}' is not a path inside this project"),
-                "Stage project-relative paths only".to_string(),
-            ));
-        }
-        requested.push(raw.to_string());
-    }
-    if requested.is_empty() {
-        return Err(JsonRpcError::invalid_params(
-            "git add requires at least one path".to_string(),
-        ));
-    }
-    Ok(requested)
-}
-
-/// What one expanded file does to the staging report.
-enum Disposition {
-    /// Excluded from the argv, with the reason shown to the caller.
-    Exclude(&'static str),
-    /// Staged, possibly with a warning.
-    Stage(Vec<String>),
-}
-
-/// Classify one expanded file:
-/// * secret/runtime found under a DIRECTORY path — excluded (and listed)
-///   unless `allow_sensitive: true`, in which case it is staged with a warning;
-/// * secret/runtime named EXPLICITLY — always staged (the caller asked for
-///   exactly this path) with a warning;
-/// * everything else — staged, with warnings for files over 1 MiB and probable
-///   binaries.
-fn classify_staged_file(
-    root: &Path,
-    relative: &str,
-    is_explicit: bool,
-    allow_sensitive: bool,
-) -> Disposition {
-    let secret = is_secret_path(relative);
-    let sensitive = secret || is_runtime_artifact(relative);
-    if sensitive && !is_explicit && !allow_sensitive {
-        return Disposition::Exclude(if secret {
-            "likely secret"
-        } else {
-            "runtime artefact"
-        });
-    }
-    let mut warnings = Vec::new();
-    if sensitive {
-        warnings.push(format!("'{relative}' looks like a secret or runtime artefact; staging it because it was named explicitly or allow_sensitive is set"));
-    }
-    let absolute = root.join(relative);
-    let metadata = std::fs::metadata(&absolute);
-    if metadata.as_ref().is_ok_and(|m| m.len() > 1024 * 1024) {
-        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-        warnings.push(format!(
-            "'{relative}' is {:.1} MiB (over the 1 MiB warning threshold)",
-            size as f64 / (1024.0 * 1024.0)
-        ));
-    }
-    if looks_binary(&absolute) {
-        warnings.push(format!(
-            "'{relative}' looks binary; check before committing"
-        ));
-    }
-    Disposition::Stage(warnings)
-}
-
-/// Announce a directory walk that did not cover the whole tree.
-///
-/// `skipped` counts entries it saw and dropped. The walk can also stop BEFORE
-/// entering a subtree, in which case it never saw the files there and
-/// `skipped` stays 0 — say so anyway, because silence would claim a complete
-/// bulk add (CodeRabbit round 8, id 4691119046).
-fn enumeration_warnings(skipped: usize, incomplete: bool) -> Vec<String> {
-    if skipped > 0 {
-        return vec![format!(
-            "directory walk hit the {}-entry budget; {} files were not enumerated \
-             — pass narrower paths to cover them",
-            2_000, skipped
-        )];
-    }
-    if incomplete {
-        return vec![
-            "directory walk stopped at its depth/entry limit; enumeration is INCOMPLETE \
-             (unknown remainder) — pass narrower paths to cover the rest"
-                .to_string(),
-        ];
-    }
-    Vec::new()
-}
-
-fn staging_outcome_inner(root: &Path, args: &Value) -> Result<StagingOutcome, JsonRpcError> {
-    let requested = requested_paths(root, args)?;
-    let allow_sensitive = args
-        .get("allow_sensitive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let explicit = requested
-        .iter()
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    let (discovered, skipped, dirs, incomplete) = expand_paths(root, &requested)?;
-
-    let mut staged = Vec::new();
-    let mut excluded = Vec::new();
-    let mut warnings = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for relative in discovered {
-        if !seen.insert(relative.clone()) {
-            continue;
-        }
-        let is_explicit = explicit.contains(&relative);
-        match classify_staged_file(root, &relative, is_explicit, allow_sensitive) {
-            Disposition::Exclude(reason) => excluded.push((relative, reason)),
-            Disposition::Stage(mut notes) => {
-                warnings.append(&mut notes);
-                staged.push(relative);
-            }
-        }
-    }
-    staged.sort();
-    staged.dedup();
-    warnings.extend(enumeration_warnings(skipped, incomplete));
-    for (relative, reason) in &excluded {
-        warnings.push(format!(
-            "excluded '{relative}' from bulk add: {reason} (stage it explicitly or set allow_sensitive:true)"
-        ));
-    }
-    let _ = dirs;
-    if staged.is_empty() && !excluded.is_empty() {
-        return Err(JsonRpcError::invalid_params_with_suggestion(
-            "nothing left to stage: every candidate was excluded as a secret or runtime artefact"
-                .to_string(),
-            "Name the files explicitly or set allow_sensitive:true".to_string(),
-        ));
-    }
-    Ok(StagingOutcome {
-        staged,
-        excluded,
-        warnings,
-    })
-}
-
-/// The `git add` command line for a staging outcome.
-///
-/// ONE definition: the plan's advertised argv, the argv the token binds, and
-/// the argv the executor runs all come from here, so the three cannot drift.
-///
-/// `--literal-pathspecs` is a GLOBAL git option, so it goes before the
-/// subcommand. `--` stops option parsing but NOT pathspec expansion: a
-/// directory containing a file literally named `*` would otherwise be handed
-/// to git as a wildcard, and `git add -- "*"` stages everything — including
-/// the `.env` the guardrail just excluded (CodeRabbit round 8, id
-/// 4691119058). Literal mode makes every enumerated name mean exactly itself.
-pub(crate) fn add_argv(outcome: &StagingOutcome) -> Vec<String> {
-    let mut argv = vec![
-        "--literal-pathspecs".to_string(),
-        "add".to_string(),
-        "--".to_string(),
-    ];
-    argv.extend(outcome.staged.iter().cloned());
-    argv
-}
 
 // ---------------------------------------------------------------------------
 // Repository state binding
@@ -1112,15 +476,36 @@ pub(super) struct ValidatedCommit {
     /// Parents for `commit-tree`: HEAD plus every `MERGE_HEAD`, so a merge
     /// commit keeps both parents and the merge is COMPLETED, not bypassed.
     pub parents: Vec<String>,
-    /// The `MERGE_HEAD` ids captured at validation, in file order.
-    ///
-    /// Kept SEPARATELY from `parents` so the publish step can compare ids, not
-    /// a count (CodeRabbit round 12, id 4700055376): quitting merge A and
-    /// starting merge B leaves `MERGE_HEAD` with one entry, so a count check
-    /// passes and the commit is published with A while B is what is pending.
-    pub merge_parents: Vec<String>,
-    /// `Some(..)` when a merge was in progress, so the publish step clears it.
-    pub merge_head: Option<PathBuf>,
+    /// The marker whose validated merge parents were appended to `parents`.
+    merge_head: Option<MergeHead>,
+}
+
+#[derive(Debug)]
+struct MergeHead {
+    path: PathBuf,
+    contents: String,
+}
+
+impl MergeHead {
+    /// Re-check the whole marker after publishing. An external Git operation
+    /// may have completed it or recorded a different merge in the meantime.
+    /// This is a best-effort final check, not a transaction across unrelated
+    /// Git processes: there is no compare-and-unlink primitive for MERGE_HEAD.
+    fn clear_if_unchanged(&self) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        match std::fs::read_to_string(&self.path) {
+            Ok(current) if current == self.contents => match std::fs::remove_file(&self.path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+            Ok(_) => Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "MERGE_HEAD changed after validation and was left untouched",
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Whether this apply is a commit that reads the WHOLE index.
@@ -1314,7 +699,14 @@ pub(super) fn validated_tree_commit(
     .ok()
     .map(|(text, _)| text.trim().to_string())
     .filter(|r| r.starts_with("refs/"));
-    let merge_head = merge_head_path(root);
+    let merge_head = merge_head_path(root)
+        .map(|path| {
+            let contents = std::fs::read_to_string(&path).map_err(|error| {
+                JsonRpcError::internal_error(format!("cannot read MERGE_HEAD: {error}"))
+            })?;
+            Ok::<_, JsonRpcError>(MergeHead { path, contents })
+        })
+        .transpose()?;
 
     // A failed HEAD probe is NOT the same as an unborn branch: a repository
     // that cannot answer is refused, not treated as empty.
@@ -1337,7 +729,6 @@ pub(super) fn validated_tree_commit(
     // Parents: HEAD, then every MERGE_HEAD line — the same parents
     // `git commit` would record, so a merge is completed rather than lost.
     let mut parents = head.into_iter().collect::<Vec<_>>();
-    let mut merge_parents: Vec<String> = Vec::new();
     if let Some(merge) = &merge_head {
         // An AUTOSTASH merge is refused rather than silently mishandled
         // (CodeRabbit round 11, id 4698955200). Plain `git commit` applies the
@@ -1356,20 +747,14 @@ pub(super) fn validated_tree_commit(
                     .to_string(),
             ));
         }
-        let text = std::fs::read_to_string(merge).map_err(|error| {
-            JsonRpcError::internal_error(format!("cannot read MERGE_HEAD: {error}"))
-        })?;
-        // The merge ids are kept as their OWN list as well as folded into
-        // `parents`: the publish step compares the ids, and a count comparison
-        // cannot tell "merge A" from "merge B replaced it" (CodeRabbit round
-        // 12, id 4700055376).
-        for line in text.lines() {
-            let oid = line.trim();
-            if is_oid(oid) {
-                merge_parents.push(oid.to_string());
-                parents.push(oid.to_string());
-            }
-        }
+        parents.extend(
+            merge
+                .contents
+                .lines()
+                .map(str::trim)
+                .filter(|oid| is_oid(oid))
+                .map(str::to_string),
+        );
     }
 
     Ok(ValidatedCommit {
@@ -1378,7 +763,6 @@ pub(super) fn validated_tree_commit(
         target_ref,
         expected_old,
         parents,
-        merge_parents,
         merge_head,
     })
 }
@@ -1606,7 +990,14 @@ pub(super) async fn run_validated_commit(
     //    EXACTLY — a count comparison lets "quit merge A, start merge B"
     //    through, since both leave one entry (CodeRabbit round 12, ids
     //    4698955164 and 4700055376).
-    if merge_parent_ids(root) != plan.merge_parents {
+    let merge_matches = match (&plan.merge_head, merge_head_path(root)) {
+        (None, None) => true,
+        (Some(merge), Some(path)) if path == merge.path => {
+            std::fs::read_to_string(path).is_ok_and(|contents| contents == merge.contents)
+        }
+        _ => false,
+    };
+    if !merge_matches {
         return Err(JsonRpcError::invalid_params_with_suggestion(
             "the pending merge changed after validation; the captured parents no longer \
              describe the repository"
@@ -1664,15 +1055,13 @@ pub(super) async fn run_validated_commit(
     // so the failure is REPORTED to the caller instead of discarded (Kilo
     // round 11, id 4698809233).
     if let Some(merge) = &plan.merge_head
-        && let Err(error) = std::fs::remove_file(merge)
-        && error.kind() != std::io::ErrorKind::NotFound
+        && let Err(error) = merge.clear_if_unchanged()
     {
         warnings.push(format!(
             "commit {} was published, but the merge state could not be cleared \
-             ({}: {error}); git will still consider a merge pending — run \
-             `git merge --quit` or remove the file by hand",
+             ({}: {error}); inspect Git's current merge state before retrying or clearing it",
             commit,
-            merge.display()
+            merge.path.display()
         ));
     }
     Ok((commit, warnings))
@@ -2021,8 +1410,7 @@ pub(crate) async fn handle(op: &str, root: &Path, args: &Value) -> Result<Value,
 #[path = "git_apply_test.rs"]
 mod test;
 
-/// Preview-token binding tests (object-id acceptance, target tracking). Split
-/// out of `git_apply_test.rs`, which is at the 2000-line cap.
+/// Preview-token binding tests (object-id acceptance, target tracking).
 #[cfg(test)]
 #[path = "git_apply_binding_test.rs"]
 mod binding_test;

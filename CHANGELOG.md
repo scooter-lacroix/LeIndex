@@ -24,7 +24,9 @@ renderers, budgets and diagnostics reach the others.
 - **`git` mutations apply for real.** A bare mutating call returns a dry-run plan
   plus a `preview_token`; re-sending the call applies it. `confirm:true` covers the
   safe subset (`add`, `commit`, `push`). New: `src/cli/mcp/git_apply.rs` and
-  `git_apply_exec.rs`, with `git_apply_test.rs`, `git_apply_binding_test.rs` and
+  `git_apply_exec.rs`, plus a shared `git_apply_staging.rs` for planning and
+  applying additions. Regression tests live alongside each module, including
+  `git_apply_test.rs`, `git_apply_binding_test.rs`, `git_apply_staging_test.rs` and
   `git_apply_exec_test.rs`.
   - The token is bound to the argv, the HEAD commit and a hash of the `git ls-files
     -s` inventory, so a plan cannot be replayed against a tree that moved; the

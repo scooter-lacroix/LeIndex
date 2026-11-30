@@ -1056,6 +1056,25 @@ async fn test_find_symbols_target_without_an_index_explains_itself() {
     assert!(value["note"].as_str().unwrap().contains("leindex_manage"));
 }
 
+#[tokio::test]
+async fn test_find_explicit_paths_explain_symbol_search_limit() {
+    let dir = project();
+    let value = run(
+        dir.path(),
+        json!({"pattern": "parse_config", "output": "definitions", "paths": ["src"]}),
+    )
+    .await;
+    assert_eq!(value["total_symbols"], 0);
+    let note = value["note"]
+        .as_str()
+        .expect("missing explicit-path guidance");
+    assert!(
+        note.contains("Remove paths") && note.contains("scope"),
+        "{note}"
+    );
+    assert!(!note.contains("action=index"), "{note}");
+}
+
 /// #085: exclude globs must apply to explicitly NAMED files too — the
 /// engine skips the filter for file roots, so the handler pre-checks.
 #[tokio::test]

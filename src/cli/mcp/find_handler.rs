@@ -546,7 +546,12 @@ async fn symbols_result(
     // it a symbols page cut at the window ceiling renders exactly like a
     // complete one.
     let mut notes: Vec<String> = Vec::new();
-    if primary.iter().all(|r| !r.indexed) {
+    if !strings(args, &["paths", "path"]).is_empty() {
+        notes.push(
+            "Symbol definitions use the project index. Remove paths and use scope for an indexed project directory, or use target=text for an explicit path."
+                .to_string(),
+        );
+    } else if primary.iter().all(|r| !r.indexed) {
         notes.push("Symbol search needs an index: run leindex_manage action=index".to_string());
     }
     if ceiling_cut {

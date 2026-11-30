@@ -506,16 +506,27 @@ pub(crate) fn parse_tsc_diagnostics(
     found
 }
 
+/// Resolve an existing check input without discarding symlink semantics.
+fn resolve_check_file(root: &Path, file: &Path) -> Result<PathBuf> {
+    // Path::join preserves an absolute input and lets the filesystem traverse
+    // symlinks before interpreting any `..`. Diagnostic spans (which may name
+    // files that do not exist) intentionally use the lexical helper instead.
+    let resolved = root
+        .join(file)
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", file.display()))?;
+    if !resolved.starts_with(root) {
+        bail!("{} is outside the project", resolved.display());
+    }
+    Ok(resolved)
+}
+
 /// Run the check that owns `file`, persist its diagnostics, and summarise.
 /// At most `max` failures are listed; the headline states how many were cut.
 pub(crate) fn check_scoped(project_root: &Path, file: &Path, max: usize) -> Result<Summary> {
     let root = std::fs::canonicalize(project_root)
         .with_context(|| format!("canonicalize {}", project_root.display()))?;
-    let file = std::fs::canonicalize(absolute(&root, file))
-        .with_context(|| format!("canonicalize {}", file.display()))?;
-    if !file.starts_with(&root) {
-        bail!("{} is outside the project", file.display());
-    }
+    let file = resolve_check_file(&root, file)?;
     let scope = find_scope(&root, &file)?;
     let (argv, cwd): (Vec<String>, Option<PathBuf>) = match &scope {
         Scope::Cargo {

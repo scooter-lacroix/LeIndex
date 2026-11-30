@@ -23,6 +23,7 @@ pub(crate) mod watcher_delta;
 
 mod neural_publish;
 
+mod incremental_base;
 mod layer_artifacts;
 mod load;
 #[cfg(test)]
@@ -1219,20 +1220,13 @@ impl LeIndex {
         Vec<crate::parse::parallel::ParsingResult>,
     )> {
         progress_stderr("Indexing: building PDG...");
-        if !state.unchanged_files.is_empty() && self.pdg.is_none() && state.pdg.is_none() {
-            self.load_pdg_from_storage().context(
-                "Failed to load existing PDG for incremental reindex. Please reindex with --force if corruption persists.",
-            )?;
-        }
         let resumed_pdg_loaded = state.resumed_pdg.is_some() && state.pdg.is_some();
-        let pdg = if resumed_pdg_loaded {
-            state.pdg.take().unwrap_or_default()
-        } else {
-            state
-                .pdg
-                .take()
-                .or_else(|| self.take_owned_pdg())
-                .unwrap_or_default()
+        let pdg = match state.pdg.take() {
+            Some(pdg) => pdg,
+            None if !state.unchanged_files.is_empty() => self.incremental_base_pdg().context(
+                "Failed to load the committed PDG for incremental reindex. Retry with --force if corruption persists.",
+            )?,
+            None => self.take_owned_pdg().unwrap_or_default(),
         };
         let parsing_results = if resumed_pdg_loaded {
             Vec::new()

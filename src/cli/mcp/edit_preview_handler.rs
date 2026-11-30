@@ -175,7 +175,7 @@ impl EditPreviewHandler {
 diff (changed lines in full, ±1 context). THE ADVERTISED WORKFLOW: preview, then \
 apply with preview_token + project_path ONLY — do not resend the edit text. \
 Accepts file_path + old_text/new_text, or a batch changes[] whose entries carry \
-their own file_path (atomic across files, one token for the whole batch)."
+their own file_path (one preview token for the whole batch)."
     }
 
     pub fn argument_schema(&self) -> Value {
@@ -200,7 +200,7 @@ their own file_path (atomic across files, one token for the whole batch)."
                 },
                 "changes": {
                     "type": "array",
-                    "description": "Advanced mode: list of changes. Single file: each has 'type' (replace_text/rename_symbol). Batch: each replace_text carries its own 'file_path' (applied atomically across files; one preview_token for the whole batch).",
+                    "description": "Advanced mode: list of changes. Single file: each has 'type' (replace_text/rename_symbol). Batch: each replace_text carries its own 'file_path' (planned before any writes, with best-effort rollback; one preview_token for the whole batch).",
                     "items": { "type": "object" }
                 }
             },
@@ -273,7 +273,7 @@ their own file_path (atomic across files, one token for the whole batch)."
             .position(|f| f.display_path == primary_display)
             .ok_or_else(|| JsonRpcError::internal_error("batch plan lost its primary file"))?;
         let primary_file = &plan.files[primary_idx];
-        let cache_entry = if plan.files.len() == 1 {
+        let cache_entry = if !batch_mode {
             EditCacheEntry::single_file(
                 primary_file.canonical_path.clone(),
                 preview_token.clone(),
@@ -297,6 +297,7 @@ their own file_path (atomic across files, one token for the whole batch)."
                 changes: plan.files.iter().flat_map(|f| f.changes.clone()).collect(),
                 timestamp: chrono::Utc::now(),
                 original_hashes: hashes,
+                batch_owners: plan.cached_owners()?,
             }
         };
         store_preview_in_cache(&storage_path, cache_entry).await?;

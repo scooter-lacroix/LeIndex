@@ -388,7 +388,7 @@ async fn write_single(
     }))
 }
 
-/// Write a multi-file batch atomically, or report that nothing needed writing.
+/// Apply a multi-file batch with checked rollback, or report a no-op.
 /// `Ok(None)` means every file was already identical, so the parsed change
 /// count must not be reported as applied.
 async fn write_batch(
@@ -537,6 +537,7 @@ async fn acquire_from_token(
         let plan = edit_batch::resolve_batch_from_changes(
             &entry.changes,
             &entry.original_hashes,
+            &entry.batch_owners,
             project_root,
         )
         .await?;
@@ -781,7 +782,7 @@ impl EditApplyHandler {
         "Apply a previewed edit with ONLY preview_token + project_path — the token \
 IS the edit (advertised default; do not resend old_text/new_text). Without a \
 preview: file_path + old_text + new_text, or a batch changes[] whose entries \
-carry their own file_path (atomic across files). validate:\"syntax\" runs a \
+carry their own file_path (checked writes with best-effort rollback). validate:\"syntax\" runs a \
 tree-sitter parse of every edited file after the write."
     }
 
@@ -815,7 +816,7 @@ tree-sitter parse of every edited file after the write."
                 },
                 "changes": {
                     "type": "array",
-                    "description": "FRESH MODE batch: changes to apply, each optionally carrying its own 'file_path'. Entries across multiple files are applied atomically (all-or-nothing, rolled back on failure). Do NOT send alongside preview_token.",
+                    "description": "FRESH MODE batch: changes to apply, each optionally carrying its own 'file_path'. Every file is checked before writing; on failure, earlier writes are rolled back if their bytes still match. Do NOT send alongside preview_token.",
                     "items": { "type": "object" }
                 },
                 "dry_run": {

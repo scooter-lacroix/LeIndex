@@ -53,9 +53,10 @@ include = [
 [features]
 default = ["full"]
 
-# Full feature set - everything included. This list must stay COMPLETE: every
-# feature defined in this table is a member, enforced by
-# tests/cargo_install_layout_test.rs. Omitting one is a silent, high-cost
+# All product features are enabled by default, enforced by
+# tests/cargo_install_layout_test.rs. Build instrumentation such as `memprof`
+# must be requested explicitly because it changes the process allocator.
+# Omitting a product feature is a silent, high-cost
 # defect: `system-one` and `onnx` were both missing here, so a default build
 # compiled the System-One gate out while `leindex setup --check` reported
 # `INACTIVE` with no `issue:` line naming the cause.
@@ -80,7 +81,6 @@ full = [
     "onnx",
     "onnx-migraphx",
     "turso",
-    "memprof",
     "structural-search",
     "tui",
 ]
@@ -316,8 +316,8 @@ remote-embeddings = ["search", "onnx", "dep:reqwest", "dep:async-trait"]
 # Deep heap profiling support (build-time gated).
 #
 # Enables jemalloc heap profiling via the `jemalloc` allocator with profiling
-# enabled. Member of `full`, so default builds and CI run on jemalloc;
-# profiling itself is triggered at RUN time via `MALLOC_CONF`.
+# enabled. Opt in with `--features memprof`; normal builds and the memory
+# gate use the system allocator. Enable sampling at run time via `MALLOC_CONF`.
 #
 # VAL-MEASURE-025: memprof is build-time gated.
 # VAL-MEASURE-026: Building with --features memprof succeeds.

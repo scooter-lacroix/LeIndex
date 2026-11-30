@@ -891,8 +891,8 @@ async fn mutation_plan(op: &Op, root: &Path, args: &Value) -> Result<Value, Json
         // disagree with the argv the token binds. Run off the async worker:
         // the ignore probe polls a child for up to ten seconds (CodeRabbit
         // round 11, id 4698955145).
-        let outcome = super::git_apply::staging_outcome_async(root, args).await?;
-        (super::git_apply::add_argv(&outcome), Some(outcome))
+        let outcome = super::git_apply_staging::staging_outcome_async(root, args).await?;
+        (super::git_apply_staging::add_argv(&outcome), Some(outcome))
     } else {
         (plan_argv(op, root, &args.clone())?, None)
     };
@@ -1142,7 +1142,7 @@ fn delete_flag(args: &Value) -> bool {
 ///
 /// This is the single place a mutation's command line is decided, with one
 /// documented exception: `add` is built by
-/// [`super::git_apply::add_argv`] from a `StagingOutcome` the caller already
+/// [`super::git_apply_staging::add_argv`] from a `StagingOutcome` the caller already
 /// has, because the stage list IS the reviewer-facing report and recomputing
 /// it here would let the plan and the payload disagree. Its arm below routes
 /// through that same helper, so the definition still has one owner.
@@ -1261,8 +1261,8 @@ fn plan_argv(op: &Op, root: &Path, args: &Value) -> Result<Vec<String>, JsonRpcE
     match op.name {
         // `add` is planned over the exact post-exclusion path list the
         // guardrails produce, so the plan's staged list is the truth.
-        "add" => Ok(super::git_apply::add_argv(
-            &super::git_apply::staging_outcome(root, args)?,
+        "add" => Ok(super::git_apply_staging::add_argv(
+            &super::git_apply_staging::staging_outcome(root, args)?,
         )),
         "commit" => commit_argv(root, args),
         "checkout" => Ok(target_argv(

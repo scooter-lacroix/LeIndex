@@ -40,7 +40,7 @@ fn symbol_at(content: &str, name: &str, start_marker: &str) -> CatalogSymbol {
 
 #[test]
 fn test_number_lines_emits_each_number_exactly_once() {
-    let out = number_lines("fn a() {}\nfn b() {}", 599);
+    let out = number_lines(["fn a() {}", "fn b() {}"], 599);
     assert_eq!(out, "599 fn a() {}\n600 fn b() {}");
     assert!(!out.contains("│"), "no gutter bar in the body");
     assert!(!out.contains("600:"), "no colon-number duplication");
@@ -48,7 +48,7 @@ fn test_number_lines_emits_each_number_exactly_once() {
 
 #[test]
 fn test_number_lines_is_unpadded_for_wide_files() {
-    let out = number_lines("x", 1);
+    let out = number_lines(["x"], 1);
     assert_eq!(out, "1 x", "line 1 is not padded to a fixed gutter width");
 }
 
@@ -62,8 +62,7 @@ fn test_number_lines_is_unpadded_for_wide_files() {
 #[test]
 fn test_number_lines_preserves_trailing_blank_lines_in_a_selected_range() {
     // Lines 2..=5 of `alpha\n\nbeta\n\n\ngamma\n`: "", "beta", "", "".
-    let selected = ["", "beta", "", ""].join("\n");
-    let out = number_lines(&selected, 2);
+    let out = number_lines(["", "beta", "", ""], 2);
     assert_eq!(
         out, "2 \n3 beta\n4 \n5 ",
         "all four selected lines are rendered, still on their real line numbers"
@@ -79,7 +78,7 @@ fn test_number_lines_preserves_trailing_blank_lines_in_a_selected_range() {
 /// regress the middle one.
 #[test]
 fn test_number_lines_preserves_interior_blank_lines() {
-    let out = number_lines("a\n\nb", 7);
+    let out = number_lines(["a", "", "b"], 7);
     assert_eq!(out, "7 a\n8 \n9 b");
 }
 
@@ -87,7 +86,8 @@ fn test_number_lines_preserves_interior_blank_lines() {
 /// one numbered empty line.
 #[test]
 fn test_number_lines_renders_an_empty_selection_as_empty() {
-    assert_eq!(number_lines("", 600), "");
+    assert_eq!(number_lines([], 600), "");
+    assert_eq!(number_lines([""], 600), "600 ");
 }
 
 // =============================================================================
@@ -270,10 +270,23 @@ fn test_elide_truncation_is_announced_not_silent() {
     ];
     let out = elide_around(ELIDE_SRC, &symbols, "focus", "fixture.rs", 4).unwrap();
     assert!(
-        out.body.contains("more lines (elided view truncated"),
-        "truncation must be announced: {}",
+        out.body
+            .ends_with("+4 more lines (elided view truncated at max_lines=4)"),
+        "truncation must count the remaining source lines after collapsed siblings: {}",
         out.body
     );
+}
+
+#[test]
+fn test_elide_exact_fit_does_not_announce_collapsed_tail_as_truncated() {
+    let source = "fn focus() {\n    let x = 1;\n}\nfn sibling() {\n    let y = 2;\n}\n";
+    let symbols = vec![
+        symbol_at(source, "focus", "fn focus"),
+        symbol_at(source, "sibling", "fn sibling"),
+    ];
+    let out = elide_around(source, &symbols, "focus", "fixture.rs", 4).unwrap();
+    assert_eq!(out.body.lines().count(), 4, "{}", out.body);
+    assert!(!out.body.contains("truncated"), "{}", out.body);
 }
 
 #[test]

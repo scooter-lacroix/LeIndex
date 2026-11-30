@@ -89,6 +89,21 @@ fn test_parse_tsc_diagnostics_skips_paths_outside_the_project() {
     assert_eq!(found[0].file, PathBuf::from("/web/src/app.ts"));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_check_input_preserves_symlink_traversal_before_parent_segments() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let intended = root.join("nested/src/lib.rs");
+    write(&intended, "// intended member");
+    write(&root.join("src/lib.rs"), "// root package");
+    std::os::unix::fs::symlink(root.join("nested/src"), root.join("link")).unwrap();
+
+    let input = Path::new("link/../src/lib.rs");
+    assert_eq!(resolve_check_file(&root, input).unwrap(), intended);
+    assert_eq!(resolve_check_file(&root, &intended).unwrap(), intended);
+}
+
 #[test]
 fn test_find_scope_prefers_nearest_package_and_skips_workspace_root() {
     let dir = tempfile::tempdir().unwrap();

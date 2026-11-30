@@ -1,5 +1,6 @@
 use super::helpers::{
     extract_bool, extract_string, extract_usize, get_direct_callers, node_type_str,
+    wrap_read_live_meta,
 };
 use super::protocol::JsonRpcError;
 use super::read_paths::{self, ConsultVerdict};
@@ -134,9 +135,8 @@ async fn read_file_content(resolved_file_path: &Path) -> Result<(String, usize),
     Ok((content, total_lines))
 }
 
-/// Validate the requested window against the file and slice it (1-based,
-/// inclusive bounds).
-fn visible_slice(
+/// Validate and number the requested window (1-based, inclusive bounds).
+fn render_visible_slice(
     content: &str,
     start_line: usize,
     end_line: usize,
@@ -152,12 +152,11 @@ fn visible_slice(
             "end_line {end_line} precedes start_line {start_line}"
         )));
     }
-    Ok(content
+    let selected = content
         .lines()
         .skip(start_line - 1)
-        .take(end_line.saturating_sub(start_line - 1))
-        .collect::<Vec<_>>()
-        .join("\n"))
+        .take(end_line.saturating_sub(start_line - 1));
+    Ok(read_paths::number_lines(selected, start_line))
 }
 
 fn visible_byte_range(
@@ -434,13 +433,6 @@ async fn pdg_enrichment(
     Ok((symbol_map, context, "fresh"))
 }
 
-/// Attach the read-path freshness badge WITHOUT touching the project lock
-/// (§3.10). Reads the health snapshot file directly, so a background
-/// reindex holding the write lock cannot stall or gate a live read.
-fn wrap_read_result(result: Value, project_root: &Path) -> Value {
-    super::helpers::wrap_read_live_meta(result, project_root)
-}
-
 #[allow(missing_docs)]
 /// The retrieval block every exact, live read reports: no TF-IDF ranking, no
 /// neural scoring, and the PDG used only when it happens to be loaded.
@@ -479,7 +471,7 @@ fn unchanged_read_result(
         start_line,
         end_line,
     );
-    wrap_read_result(payload, project_root.unwrap_or(resolved_file_path))
+    wrap_read_live_meta(payload, project_root)
 }
 
 /// The `partial overlap` answer: serve only the unseen lines, reference the
@@ -505,8 +497,7 @@ fn partial_overlap_result(
     let mut served_ranges: Vec<(usize, usize)> = Vec::new();
     for (s, e) in unseen {
         let end = (*e).min(total_lines.max(1));
-        if let Ok(slice) = visible_slice(content, *s, end, total_lines) {
-            let numbered = read_paths::number_lines(&slice, *s);
+        if let Ok(numbered) = render_visible_slice(content, *s, end, total_lines) {
             if !body.is_empty() {
                 body.push('\n');
             }
@@ -536,7 +527,7 @@ fn partial_overlap_result(
         start_line,
         end_line,
     );
-    wrap_read_result(result, project_root.unwrap_or(resolved_file_path))
+    wrap_read_live_meta(result, project_root)
 }
 
 /// The inclusive 1-based window a read serves, plus the symbol anchor it
@@ -657,7 +648,7 @@ async fn elided_view_result(
         elided.focus_start_line,
         elided.focus_end_line,
     );
-    result = wrap_read_result(result, project_root.unwrap_or(resolved_file_path));
+    result = wrap_read_live_meta(result, project_root);
     if elided.served_end_line > 0 {
         ledger.record(
             session,
@@ -859,7 +850,7 @@ Works for any absolute path, including outside the project — no index required
             }
         }
 
-        let content_str = visible_slice(&content, start_line, end_line, total_lines)?;
+        let body = render_visible_slice(&content, start_line, end_line, total_lines)?;
 
         let maybe_handle = ensure_symbol_map_pdg(
             registry
@@ -887,7 +878,7 @@ Works for any absolute path, including outside the project — no index required
             "start_line": start_line,
             "end_line": end_line,
             "handle": range_handle,
-            "content": read_paths::number_lines(&content_str, start_line),
+            "content": body,
         });
 
         // Symbol-anchored reads report what they resolved to.
@@ -925,10 +916,7 @@ Works for any absolute path, including outside the project — no index required
             start_line,
             end_line,
         );
-        result = wrap_read_result(
-            result,
-            project_root.as_deref().unwrap_or(&resolved_file_path),
-        );
+        result = wrap_read_live_meta(result, project_root.as_deref());
 
         ledger.record(
             session,
@@ -986,6 +974,44 @@ mod tests {
         assert!(content.contains("8 pub fn beta"), "{content}");
         assert!(!content.contains("│"), "no gutter bar: {content}");
         assert!(!content.contains("1:"), "no colon number: {content}");
+    }
+
+    #[tokio::test]
+    async fn test_read_file_serves_a_single_blank_line_in_both_read_paths() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("blank.txt"), "alpha\n\nbeta\n").unwrap();
+        let registry = test_registry_for(dir.path());
+        let single = test_session("blank-single");
+        let partial = test_session("blank-partial");
+        let read_args = |session: &str, start, end| {
+            serde_json::json!({
+                "file_path": "blank.txt",
+                "project_path": dir.path(),
+                "_session": session,
+                "start_line": start,
+                "end_line": end,
+            })
+        };
+
+        let blank = ReadFileHandler
+            .execute(&registry, read_args(&single, 2, 2))
+            .await
+            .unwrap();
+        assert_eq!(blank["content"], "2 ");
+
+        // Earlier reads already served the nonblank edges. Resolving a
+        // partial overlap must still emit the unseen, single blank line.
+        for line in [1, 3] {
+            ReadFileHandler
+                .execute(&registry, read_args(&partial, line, line))
+                .await
+                .unwrap();
+        }
+        let unseen = ReadFileHandler
+            .execute(&registry, read_args(&partial, 1, 3))
+            .await
+            .unwrap();
+        assert_eq!(unseen["content"], "2 ");
     }
 
     #[tokio::test]

@@ -41,6 +41,10 @@ pub struct EditCacheEntry {
     /// error instead of silently mis-merging.
     #[serde(default)]
     pub original_hashes: HashMap<String, String>,
+    /// Batch change owner spelling -> previewed canonical edit target.
+    /// Entries written before this binding must be previewed again.
+    #[serde(default)]
+    pub batch_owners: HashMap<String, PathBuf>,
 }
 
 impl EditCacheEntry {
@@ -55,6 +59,7 @@ impl EditCacheEntry {
         let hash = blake3::hash(original_text.as_bytes()).to_hex().to_string();
         Self {
             original_hashes: HashMap::from([(file_path.to_string_lossy().to_string(), hash)]),
+            batch_owners: HashMap::new(),
             file_path,
             preview_token,
             original_text,
@@ -100,6 +105,20 @@ impl EditCacheEntry {
                 .changes
                 .iter()
                 .map(|c| c.estimated_size())
+                .sum::<usize>()
+            + self
+                .original_hashes
+                .iter()
+                .map(|(path, hash)| {
+                    path.len() + hash.len() + std::mem::size_of::<(String, String)>()
+                })
+                .sum::<usize>()
+            + self
+                .batch_owners
+                .iter()
+                .map(|(owner, path)| {
+                    owner.len() + path.as_os_str().len() + std::mem::size_of::<(String, PathBuf)>()
+                })
                 .sum::<usize>()
             + 64 // overhead estimate for timestamp, metadata
     }
@@ -452,6 +471,7 @@ mod tests {
             }],
             timestamp: chrono::Utc::now(),
             original_hashes: HashMap::new(),
+            batch_owners: HashMap::new(),
         }
     }
 

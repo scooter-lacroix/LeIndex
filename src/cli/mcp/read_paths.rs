@@ -201,24 +201,15 @@ pub(crate) fn escape_handle_path(raw: &str) -> String {
 // Numbered body rendering (`600 code`, no padding, no duplication)
 // =============================================================================
 
-/// Render `content` lines as `N code` starting at `start_line` (1-based).
-/// The number appears exactly once — this is the §3.1 contract.
-///
-/// Splits on `'\n'`, NOT `str::lines()`. `lines()` silently drops a trailing
-/// empty line, and this function numbers a SLICE that has already been
-/// line-selected: if the selected range ends in blank lines, `lines()`
-/// swallowed them and the caller got fewer lines than it asked for, with the
-/// numbers no longer matching the file (PR #117 review finding #116). A blank
-/// line inside the selection is content and must be rendered as one.
-///
-/// Empty input still renders as the empty string, so "no lines" does not
-/// become one phantom numbered line.
-pub(crate) fn number_lines(content: &str, start_line: usize) -> String {
-    if content.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(content.len() + 16);
-    for (index, line) in content.split('\n').enumerate() {
+/// Render selected lines as `N code` starting at `start_line` (1-based).
+/// Accept the selected lines directly so a selection containing one blank
+/// line is distinguishable from an empty selection.
+pub(crate) fn number_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    start_line: usize,
+) -> String {
+    let mut out = String::new();
+    for (index, line) in lines.into_iter().enumerate() {
         if index > 0 {
             out.push('\n');
         }
@@ -470,11 +461,20 @@ pub(crate) fn elide_around(
     let mut served_end = 0usize;
     for (idx, line) in content.lines().enumerate() {
         let line_no = idx + 1;
+        let signature = signature_at.get(&line_no);
+        if signature.is_none()
+            && collapsed_lines.binary_search(&line_no).is_ok()
+            && !in_focus(line_no)
+        {
+            continue;
+        }
         if emitted >= max_lines {
-            truncated = total_lines - emitted;
+            // The omitted tail starts at this source line, not at the count
+            // of output rows. Collapsed lines before it are already accounted for.
+            truncated = total_lines - idx;
             break;
         }
-        if let Some(&item_idx) = signature_at.get(&line_no) {
+        if let Some(&item_idx) = signature {
             let item = &collapsed[item_idx];
             let entry = if item.line_count > 1 {
                 format!(
@@ -489,9 +489,6 @@ pub(crate) fn elide_around(
             out.push_str(&entry);
             out.push('\n');
             emitted += 1;
-            continue;
-        }
-        if collapsed_lines.binary_search(&line_no).is_ok() && !in_focus(line_no) {
             continue;
         }
         out.push_str(&line_no.to_string());

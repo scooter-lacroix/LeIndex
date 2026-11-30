@@ -8,7 +8,7 @@
 //! so they cannot delay publication).
 
 use super::*;
-use crate::config::{CacheSandbox, LeIndexConfig};
+use crate::config::{LEINDEX_HOME_ENV, LeIndexConfig};
 use crate::feature_flags::{
     FeatureFlag, clear_flag_overrides_for_test, lock_flag_tests, set_flag_override_for_test,
 };
@@ -342,29 +342,38 @@ fn test_layer_hydration_matches_published_graph() {
 /// forces the rebuild-from-graph route. Same queries, same ids, same scores.
 #[test]
 fn test_layer_search_hydration_matches_graph_rebuild() {
+    const CHILD_HOME: &str = "LEINDEX_SELF_TEST_HYDRATION_HOME";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        assert_eq!(std::env::var_os(LEINDEX_HOME_ENV), Some(home));
+        assert_layer_search_hydration_matches_graph_rebuild();
+        return;
+    }
+
+    // Use a fresh config process for both legs. A writer lock in the parent
+    // cannot protect unrelated getenv calls from an in-process set_var.
+    let home = tempfile::tempdir().expect("sandbox home");
+    let test_name =
+        "cli::leindex::generation_read_tests::test_layer_search_hydration_matches_graph_rebuild";
+    let child = crate::test_env::run_self_test_with_env(
+        test_name,
+        &[
+            (CHILD_HOME, home.path().as_os_str()),
+            (LEINDEX_HOME_ENV, home.path().as_os_str()),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("running 1 test"),
+        "isolated hydration comparison did not pass\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+fn assert_layer_search_hydration_matches_graph_rebuild() {
     let _guard = lock_flag_tests();
     let _reset = crate::feature_flags::FlagOverrideReset;
-    // The graph-rebuild leg picks its query-time embedder from the AMBIENT
-    // config when the generation carries no persisted neural state
-    // (`query_remote_embedder`: "config alone decides"), while the
-    // layer-restored leg uses exactly the persisted embedder. A host config
-    // that resolves any embedder route therefore made the rebuilt engine
-    // score neurally while the restored engine stayed TF-IDF. An empty
-    // LEINDEX_HOME gives both legs the same defaults-installed config; the
-    // flag pins below handle the default preset itself.
-    // LEINDEX_HOME is process-global: hold the shared env lock for the whole
-    // sandboxed window, and point the home at an empty dir so the config
-    // load installs defaults instead of reading this host's ~/.leindex.
-    let _env_lock = crate::test_env::EnvLock
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let _sandbox = CacheSandbox::new();
-    let home = tempfile::tempdir().expect("sandbox home");
-    // SAFETY: LEINDEX_HOME mutation is serialized by _env_lock above, and
-    // _sandbox restores the previous value on drop (including on panic).
-    unsafe { std::env::set_var(crate::config::LEINDEX_HOME_ENV, home.path()) };
-    // Install the sandboxed defaults now so every later reader — hydration,
-    // rebuild, per-query scoring — sees this snapshot, not the host's.
+    // Populate the new process's config cache from its empty LEINDEX_HOME,
+    // not the host's embedder configuration.
     LeIndexConfig::load_cached();
     let dir = tempfile::tempdir().expect("tempdir");
     write_fixture_project(dir.path());

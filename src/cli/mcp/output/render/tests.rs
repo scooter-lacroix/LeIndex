@@ -136,6 +136,40 @@ fn test_render_symbol_lookup_renders_usage_sites_and_test_commands() {
     );
 }
 
+#[test]
+fn test_render_symbol_lookup_discloses_ambiguous_pytest_candidates() {
+    use crate::cli::mcp::output::trim::trim_llm_payload;
+    let raw = v(r#"{
+        "symbol": "helper",
+        "file": "src/lib.rs",
+        "kind": "tests",
+        "tests": [{
+            "name": "test_shared",
+            "file": "tests/test_shared.py",
+            "command_unavailable": "ambiguous pytest node ID",
+            "pytest_candidates": ["tests/test_shared.py::TestA::test_shared", "tests/test_shared.py::TestB::test_shared"]
+        }]
+    }"#);
+    let tests = trim_llm_payload("leindex_symbol_lookup", &raw);
+    let rendered = render_tool_output(
+        "leindex.symbol-lookup",
+        &tests,
+        &v(r#"{"symbol":"helper"}"#),
+    );
+    assert!(
+        rendered.contains("No exact command: ambiguous pytest node ID"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("tests/test_shared.py::TestA::test_shared"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("tests/test_shared.py::TestB::test_shared"),
+        "{rendered}"
+    );
+}
+
 /// The renderer must not impose a SECOND cap under the producer's.
 ///
 /// `sites_truncated` is the producer's contract and the producer already fits

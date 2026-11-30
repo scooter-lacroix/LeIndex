@@ -11,11 +11,9 @@
 //!   `cargo test -p <crate> --test <file_stem> <fn>`
 //! - pytest / Jest: `<runner> <path>::<fn>` / `<runner> <path> -t <fn>`
 //!
-//! The module path is derived by walking the file's syntax tree from the
-//! item to the root and collecting the `mod` names on the way, which gets
-//! `mod.rs`, nested `mod tests` and `#[path = "..."]` declarations right
-//! without a filesystem walk. The `-p` crate name comes from the nearest
-//! ancestor `Cargo.toml`.
+//! The Rust filter combines the file's inline ancestry with a bounded
+//! walk from the Cargo target root through external modules. The `-p`
+//! crate name comes from the nearest ancestor `Cargo.toml`.
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -44,8 +42,37 @@ pub(crate) struct TestTarget {
     pub call_depth: usize,
     /// What marked it as a test (`#[test]`, `name convention`, `test file`).
     pub evidence: &'static str,
-    /// Exact runnable command.
-    pub command: String,
+    /// A runnable command or an explicit reason a selector cannot be generated.
+    command: TestCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestCommand {
+    Runnable(String),
+    AmbiguousPytest(Vec<String>),
+    Unavailable(String),
+}
+
+impl TestCommand {
+    fn add_to_json(&self, value: &mut Value) {
+        match self {
+            Self::Runnable(command) => value["command"] = serde_json::json!(command),
+            Self::AmbiguousPytest(candidates) => {
+                value["command_unavailable"] = serde_json::json!("ambiguous pytest node ID");
+                value["pytest_candidates"] = serde_json::json!(candidates);
+            }
+            Self::Unavailable(reason) => value["command_unavailable"] = serde_json::json!(reason),
+        }
+    }
+
+    fn render_cost(&self) -> usize {
+        match self {
+            Self::Runnable(command) | Self::Unavailable(command) => command.len(),
+            Self::AmbiguousPytest(candidates) => {
+                60 + candidates.iter().map(|id| id.len() + 3).sum::<usize>()
+            }
+        }
+    }
 }
 
 impl TestTarget {
@@ -57,8 +84,8 @@ impl TestTarget {
             "type": self.kind,
             "call_depth": self.call_depth,
             "evidence": self.evidence,
-            "command": self.command,
         });
+        self.command.add_to_json(&mut value);
         if let Some(line) = self.line {
             value["line"] = serde_json::json!(line);
         }
@@ -67,7 +94,7 @@ impl TestTarget {
 
     /// Approximate response cost, used for budget filling.
     pub(crate) fn render_cost(&self) -> usize {
-        self.name.len() + self.file.len() + self.command.len() + 48
+        self.name.len() + self.file.len() + self.command.render_cost() + 48
     }
 }
 
@@ -350,7 +377,10 @@ enum CargoTarget {
     /// The package's library target (selected with `--lib`).
     Lib,
     /// A binary target, under the name Cargo gives it (`--bin <name>`).
-    Bin(String),
+    Bin {
+        name: String,
+        required_features: Vec<String>,
+    },
 }
 
 /// Every target the package in `package_dir` defines, as
@@ -425,7 +455,21 @@ fn explicit_bins(
         };
         claimed.insert(path.clone());
         if path.is_file() {
-            targets.push((path, CargoTarget::Bin(name.to_string())));
+            let required_features = entry
+                .get("required-features")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            targets.push((
+                path,
+                CargoTarget::Bin {
+                    name: name.to_owned(),
+                    required_features,
+                },
+            ));
         }
     }
     (targets, claimed)
@@ -469,6 +513,42 @@ fn discovered_bins(package_dir: &Path, package_name: &str) -> Vec<(PathBuf, Stri
     discovered
 }
 
+/// Cargo applies the legacy inference default only to edition 2015.
+fn uses_legacy_edition(package_dir: &Path, package: Option<&toml::Value>) -> bool {
+    let Some(edition) = package.and_then(|table| table.get("edition")) else {
+        return true;
+    };
+    if let Some(value) = edition.as_str() {
+        return value == "2015";
+    }
+    if edition.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+        return false;
+    }
+    let inherited_edition = |dir: &Path| {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .ok()?
+            .parse::<toml::Table>()
+            .ok()?
+            .get("workspace")?
+            .get("package")?
+            .get("edition")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    if let Some(path) = package
+        .and_then(|table| table.get("workspace"))
+        .and_then(toml::Value::as_str)
+    {
+        return inherited_edition(&package_dir.join(path)).as_deref() == Some("2015");
+    }
+    package_dir
+        .ancestors()
+        .take(16)
+        .find_map(inherited_edition)
+        .as_deref()
+        == Some("2015")
+}
+
 fn cargo_targets(package_dir: &Path) -> Vec<(PathBuf, CargoTarget)> {
     let Ok(text) = std::fs::read_to_string(package_dir.join("Cargo.toml")) else {
         return Vec::new();
@@ -482,31 +562,50 @@ fn cargo_targets(package_dir: &Path) -> Vec<(PathBuf, CargoTarget)> {
         .and_then(toml::Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let switch = |key: &str| -> bool {
+    let switch = |key: &str, default: bool| -> bool {
         package
             .and_then(|section| section.get(key))
             .and_then(toml::Value::as_bool)
-            .unwrap_or(true)
+            .unwrap_or(default)
     };
 
     let mut targets: Vec<(PathBuf, CargoTarget)> = Vec::new();
     // A `[lib]` table declares the library explicitly; only its `path` is
     // optional (default `src/lib.rs`). Without the table, auto-discovery
     // decides, which `autolib = false` turns off.
-    if let Some(path) = lib_target(package_dir, &table, switch("autolib")) {
+    if let Some(path) = lib_target(package_dir, &table, switch("autolib", true)) {
         targets.push((path, CargoTarget::Lib));
     }
     let (mut bins, claimed) = explicit_bins(package_dir, &package_name, &table);
-    targets.append(&mut bins);
-
-    if !switch("autobins") {
-        return targets;
-    }
-    for (root, name) in discovered_bins(package_dir, &package_name) {
-        if !claimed.contains(&root) && !targets.iter().any(|(known, _)| known == &root) {
-            targets.push((root, CargoTarget::Bin(name)));
+    let has_explicit_bins = table
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|entries| !entries.is_empty());
+    if switch(
+        "autobins",
+        !has_explicit_bins || !uses_legacy_edition(package_dir, package),
+    ) {
+        for (root, name) in discovered_bins(package_dir, &package_name) {
+            let name_claimed = bins.iter().any(|(_, target)| {
+                matches!(target, CargoTarget::Bin { name: explicit, .. } if explicit == &name)
+            });
+            if !name_claimed && !claimed.contains(&root) {
+                targets.push((
+                    root,
+                    CargoTarget::Bin {
+                        name,
+                        required_features: Vec::new(),
+                    },
+                ));
+            }
         }
     }
+    targets.append(&mut bins);
+    // A shared module can have more than one owner. Prefer the library,
+    // then binaries that can run with the default features.
+    targets.sort_by_key(|(_, target)| {
+        matches!(target, CargoTarget::Bin { required_features, .. } if !required_features.is_empty())
+    });
     targets
 }
 
@@ -555,11 +654,11 @@ fn unit_module_path(
 /// Module path of the out-of-line module whose file IS `file`, by resolving
 /// `mod` declarations from the crate root with the compiler's rules.
 ///
-/// A `mod x;` declared in a file is looked up relative to the declaring
-/// module's directory, which is the file's own directory for a root or
-/// `mod.rs`, and `<dir>/<stem>/` for any other file (so `src/foo.rs`'s
-/// children live in `src/foo/`). An inline `mod a { mod b; }` makes `a` part
-/// of that directory. `#[path = "p"]` is relative to the same directory.
+/// Ordinary external modules resolve beside the crate root or mod.rs (and
+/// explicitly located modules), but use the stem directory in other files.
+/// An explicit path outside an inline module is instead relative to its
+/// declaring file. Inline modules use their own path override or join their
+/// name onto the ordinary module directory.
 ///
 /// Only the chain that actually reaches `file` is returned, together with
 /// the crate ROOT file the chain starts from (which decides the Cargo
@@ -585,6 +684,10 @@ fn out_of_line_module_ancestry(file: &str) -> Option<(std::path::PathBuf, Vec<St
     fn path_attribute(item: tree_sitter::Node<'_>, text: &str) -> Option<String> {
         let mut prev = item.prev_sibling();
         while let Some(node) = prev {
+            if matches!(node.kind(), "line_comment" | "block_comment") {
+                prev = node.prev_sibling();
+                continue;
+            }
             if node.kind() != "attribute_item" {
                 break;
             }
@@ -605,48 +708,9 @@ fn out_of_line_module_ancestry(file: &str) -> Option<(std::path::PathBuf, Vec<St
         None
     }
 
-    /// The directory that `mod x;` declared in (`file`, `is_mod_rs`) with an
-    /// inline-nesting of `inline` resolves against.
-    fn module_dir(file: &Path, is_mod_rs: bool, inline: &[String]) -> PathBuf {
-        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        let mut base = if is_mod_rs {
-            dir
-        } else {
-            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            dir.join(stem)
-        };
-        for segment in inline {
-            base = base.join(segment);
-        }
-        base
-    }
-
-    /// Where `mod x;` (with optional `#[path]`) lands, or `None` when neither
-    /// candidate exists on disk.
-    fn resolve(base: &Path, name: &str, attr: Option<&str>) -> Option<PathBuf> {
-        if let Some(rel) = attr {
-            let p = base.join(rel);
-            return p.is_file().then_some(p);
-        }
-        let flat = base.join(format!("{name}.rs"));
-        if flat.is_file() {
-            return Some(flat);
-        }
-        let nested = base.join(name).join("mod.rs");
-        nested.is_file().then_some(nested)
-    }
-
     let target = Path::new(file);
     let canonical_target = target.canonicalize().ok()?;
-    let mut package_dir = target.parent()?.to_path_buf();
-    for _ in 0..16 {
-        if package_dir.join("Cargo.toml").is_file() {
-            break;
-        }
-        if !package_dir.pop() {
-            return None;
-        }
-    }
+    let package_dir = cargo_package_dir(target)?;
     // Every crate root the package has: the library, the default binary,
     // `src/bin/*.rs`, `src/bin/*/main.rs` and any `[[bin]]`/`[lib]` with an
     // explicit `path` — the same table Cargo builds (see [`cargo_targets`]).
@@ -657,23 +721,21 @@ fn out_of_line_module_ancestry(file: &str) -> Option<(std::path::PathBuf, Vec<St
         .into_iter()
         .map(|(root, _)| root)
         .collect();
-    let same = |p: &Path| p.canonicalize().ok() == Some(canonical_target.clone());
-    for root in &roots {
-        if same(root) {
-            return Some((root.clone(), Vec::new()));
-        }
-    }
-
+    let same = |p: &Path| p.canonicalize().is_ok_and(|path| path == canonical_target);
     // Files still to expand, with the module path that declares them and
     // the crate root they descend from (which decides the Cargo target).
     let mut queue: Vec<(PathBuf, bool, Vec<String>, PathBuf)> = roots
-        .iter()
-        .map(|root| (root.clone(), true, Vec::new(), root.clone()))
+        .into_iter()
+        .rev()
+        .map(|root| (root.clone(), true, Vec::new(), root))
         .collect();
     let mut visited = 0usize;
-    while let Some((file, is_mod_rs, prefix, crate_root)) = queue.pop() {
+    while let Some((file, direct_dir, prefix, crate_root)) = queue.pop() {
         if prefix.len() > 32 {
             continue;
+        }
+        if same(&file) {
+            return Some((crate_root, prefix));
         }
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
@@ -681,15 +743,14 @@ fn out_of_line_module_ancestry(file: &str) -> Option<(std::path::PathBuf, Vec<St
         let Some(tree) = parse(&text) else {
             continue;
         };
-        // Walk every `mod_item` at any depth, tracking inline nesting so the
-        // resolution directory is right for children of inline modules.
-        let mut walk = vec![(tree.root_node(), Vec::<String>::new(), prefix.clone())];
-        while let Some((node, inline, path)) = walk.pop() {
+        let dirs = ModuleDirs::for_file(&file, direct_dir);
+        let mut walk = vec![(tree.root_node(), dirs, prefix)];
+        while let Some((node, dirs, path)) = walk.pop() {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() != "mod_item" {
                     if child.child_count() > 0 {
-                        walk.push((child, inline.clone(), path.clone()));
+                        walk.push((child, dirs.clone(), path.clone()));
                     }
                     continue;
                 }
@@ -705,31 +766,57 @@ fn out_of_line_module_ancestry(file: &str) -> Option<(std::path::PathBuf, Vec<St
                 };
                 let mut path = path.clone();
                 path.push(name.to_string());
-                let has_body = child
-                    .children(&mut child.walk())
-                    .any(|c| c.kind() == "declaration_list");
-                if has_body {
-                    // Inline module: descend with it added to the nesting.
-                    let mut inline = inline.clone();
-                    inline.push(name.to_string());
-                    walk.push((child, inline, path));
-                    continue;
-                }
-                let base = module_dir(&file, is_mod_rs, &inline);
                 let attr = path_attribute(child, &text);
-                let Some(resolved) = resolve(&base, name, attr.as_deref()) else {
+                if child.child_by_field_name("body").is_some() {
+                    walk.push((child, dirs.inline(name, attr.as_deref()), path));
                     continue;
-                };
-                if same(&resolved) {
-                    return Some((crate_root.clone(), path));
                 }
-                let child_is_mod_rs =
-                    resolved.file_name().and_then(|n| n.to_str()) == Some("mod.rs");
-                queue.push((resolved, child_is_mod_rs, path, crate_root.clone()));
+                if let Some((resolved, direct_dir)) = dirs.resolve(name, attr.as_deref()) {
+                    queue.push((resolved, direct_dir, path, crate_root.clone()));
+                }
             }
         }
     }
     None
+}
+
+/// Filesystem bases for ordinary module lookup and an explicit path.
+#[derive(Clone)]
+struct ModuleDirs {
+    ordinary: PathBuf,
+    explicit: PathBuf,
+}
+
+impl ModuleDirs {
+    fn for_file(file: &Path, direct_dir: bool) -> Self {
+        let explicit = file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+        let ordinary = match file.file_stem() {
+            Some(stem) if !direct_dir => explicit.join(stem),
+            _ => explicit.clone(),
+        };
+        Self { ordinary, explicit }
+    }
+
+    fn inline(&self, name: &str, attr: Option<&str>) -> Self {
+        let dir = attr.map_or_else(|| self.ordinary.join(name), |path| self.explicit.join(path));
+        Self {
+            ordinary: dir.clone(),
+            explicit: dir,
+        }
+    }
+
+    fn resolve(&self, name: &str, attr: Option<&str>) -> Option<(PathBuf, bool)> {
+        if let Some(path) = attr {
+            let file = self.explicit.join(path);
+            return file.is_file().then_some((file, true));
+        }
+        let flat = self.ordinary.join(format!("{name}.rs"));
+        if flat.is_file() {
+            return Some((flat, false));
+        }
+        let nested = self.ordinary.join(name).join("mod.rs");
+        nested.is_file().then_some((nested, true))
+    }
 }
 
 /// A `pytest` locator: the single node id that names one test, or the
@@ -863,25 +950,6 @@ fn pytest_locator(
     }
 }
 
-/// A single valid pytest node id, or the ambiguity text when the name alone
-/// cannot name one test (see [`pytest_locator`]).
-fn pytest_node_id(
-    file: &str,
-    name: &str,
-    byte_range: (usize, usize),
-    source: Option<&crate::cli::mcp::call_sites::FileSource>,
-) -> String {
-    match pytest_locator(file, name, byte_range, source) {
-        PytestLocator::Id(id) => id,
-        PytestLocator::Ambiguous(ids) => format!(
-            "(ambiguous pytest id for {name} in {file}: {} — the index does not \
-             say which definition this target is; look the test up by file and \
-             line)",
-            ids.join(" | ")
-        ),
-    }
-}
-
 /// The Cargo target that owns the unit test in `file`.
 ///
 /// A unit test lives in exactly one target: the library, or a binary.
@@ -908,12 +976,12 @@ fn command_for(
     node: &Node,
     line: Option<usize>,
     source: Option<&crate::cli::mcp::call_sites::FileSource>,
-) -> String {
+) -> TestCommand {
     let file = node.file_path.as_ref();
     let dash_p = cargo_package(file)
         .map(|crate_name| format!("-p {crate_name} "))
         .unwrap_or_default();
-    match runner_for(file, &node.language) {
+    let command = match runner_for(file, &node.language) {
         Some(TestRunner::CargoIntegration) => {
             // Cargo names an integration target after the file stem
             // (`tests/api_test.rs` => `api_test`) — but a DIRECTORY target is
@@ -940,8 +1008,16 @@ fn command_for(
             match cargo_unit_target(file) {
                 // The binary's OWN name: `--bin <package>` only works when
                 // no `[[bin]]` renamed the target.
-                Some(CargoTarget::Bin(bin)) => {
-                    format!("cargo test {dash_p}--bin {bin} {path} -- --exact")
+                Some(CargoTarget::Bin {
+                    name,
+                    required_features,
+                }) => {
+                    let features = if required_features.is_empty() {
+                        String::new()
+                    } else {
+                        format!("--features {} ", required_features.join(","))
+                    };
+                    format!("cargo test {dash_p}{features}--bin {name} {path} -- --exact")
                 }
                 _ => format!("cargo test {dash_p}--lib {path} -- --exact"),
             }
@@ -954,18 +1030,23 @@ fn command_for(
             // ancestry (`file::TestFoo::test_bar`) is required for a method
             // and comes from the live tree; a line number is not part of a
             // node id, so it is not appended.
-            let locator = pytest_node_id(file, &node.name, node.byte_range, source);
-            format!("pytest {locator}")
+            match pytest_locator(file, &node.name, node.byte_range, source) {
+                PytestLocator::Id(id) => format!("pytest {id}"),
+                PytestLocator::Ambiguous(candidates) => {
+                    return TestCommand::AmbiguousPytest(candidates);
+                }
+            }
         }
         Some(TestRunner::Jest) => format!("npx jest {} -t {}", file, node.name),
         None => {
             let at = line.map_or_else(|| "?".to_string(), |l| l.to_string());
-            format!(
-                "(no runner known for {} files) read {}:{}",
+            return TestCommand::Unavailable(format!(
+                "no runner known for {} files; read {}:{}",
                 node.language, file, at
-            )
+            ));
         }
-    }
+    };
+    TestCommand::Runnable(command)
 }
 
 /// Callers of `node_id` by BFS level: direct callers at depth 1 first, then
@@ -1108,10 +1189,6 @@ pub(crate) fn tests_for(
     let mut targets = Vec::new();
     let mut truncated = false;
     for (caller_id, call_depth) in callers_by_depth(pdg, node_id, depth) {
-        if targets.len() >= max_targets {
-            truncated = true;
-            break;
-        }
         let Some(node) = pdg.get_node(caller_id) else {
             continue;
         };
@@ -1120,6 +1197,10 @@ pub(crate) fn tests_for(
         else {
             continue;
         };
+        if targets.len() >= max_targets {
+            truncated = true;
+            break;
+        }
         let line = source.as_ref().and_then(|src| {
             src.tree.as_ref().and_then(|tree| {
                 crate::cli::mcp::call_sites::node_for_range(tree.root_node(), node.byte_range).map(

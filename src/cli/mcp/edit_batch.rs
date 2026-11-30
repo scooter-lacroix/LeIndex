@@ -1,17 +1,19 @@
-//! Multi-file atomic batch edits (§4.3).
+//! Multi-file batch edits (§4.3).
 //!
 //! A batch is a `changes[]` whose entries carry their own `file_path`.
-//! Every file is resolved and edited in memory FIRST; only when every
-//! change of every file validated does anything touch the disk. Writes
-//! are atomic (temp file + persist) and, if a write fails after another
-//! file was already written, the already-written files are restored —
-//! all-or-nothing.
+//! Every file is resolved and edited in memory. Only after every change
+//! in every file has been validated do writes touch the disk. Writes
+//! replace each file atomically (temp file + persist). A failed write
+//! triggers best-effort rollback of earlier writes, without knowingly
+//! overwriting a newer edit. Independent writers need their own coordination;
+//! this is not a filesystem transaction.
 
 use super::helpers::{apply_changes_in_memory, parse_edit_changes, validate_file_within_project};
 use super::protocol::JsonRpcError;
 use crate::edit::EditChange;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::{HashMap, hash_map::Entry};
+use std::path::{Path, PathBuf};
 
 /// One file of a validated batch: pre-edit content, post-edit content.
 pub(crate) struct BatchFileEdit {
@@ -37,6 +39,29 @@ impl BatchEditPlan {
     /// Total parsed changes across all files.
     pub fn change_count(&self) -> usize {
         self.files.iter().map(|f| f.changes.len()).sum()
+    }
+
+    /// Bind every caller spelling to the exact file its offsets were computed
+    /// against, including different spellings grouped into one file plan.
+    pub fn cached_owners(&self) -> Result<HashMap<String, PathBuf>, JsonRpcError> {
+        let mut owners = HashMap::new();
+        for file in &self.files {
+            for change in &file.changes {
+                let owner = batch_owner(change)?;
+                match owners.entry(owner.to_string()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(file.canonical_path.clone());
+                    }
+                    Entry::Occupied(entry) if entry.get() != &file.canonical_path => {
+                        return Err(JsonRpcError::invalid_params(format!(
+                            "Batch path '{owner}' changed target while planning — request a new LeIndex [Edit Preview]."
+                        )));
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+        }
+        Ok(owners)
     }
 }
 
@@ -134,32 +159,48 @@ pub(crate) async fn resolve_batch(
     Ok(BatchEditPlan { files })
 }
 
-/// Rebuild a batch plan from a cached preview's changes. The file content is
-/// re-read (staleness is re-validated by the caller via the cached hashes)
-/// and the changes are re-applied in memory.
+fn batch_owner(change: &EditChange) -> Result<&str, JsonRpcError> {
+    if let EditChange::ReplaceText {
+        file_path: Some(owner),
+        ..
+    } = change
+    {
+        Ok(owner)
+    } else {
+        Err(JsonRpcError::invalid_params(
+            "Cached batch preview contains a change without a file_path",
+        ))
+    }
+}
+
+/// Rebuild a batch plan only when each caller spelling still resolves to its
+/// previewed owner and that owner's bytes still match the preview.
 pub(crate) async fn resolve_batch_from_changes(
     changes: &[EditChange],
-    integrity_hashes: &std::collections::HashMap<String, String>,
-    project_root: &std::path::Path,
+    integrity_hashes: &HashMap<String, String>,
+    owners: &HashMap<String, PathBuf>,
+    project_root: &Path,
 ) -> Result<BatchEditPlan, JsonRpcError> {
     // Re-group the cached changes by CANONICAL file identity, preserving
     // first-mention order (same merge rationale as resolve_batch).
     let mut groups: Vec<(std::path::PathBuf, String, Vec<&EditChange>)> = Vec::new();
     for change in changes {
-        let crate::edit::EditChange::ReplaceText {
-            file_path: Some(owner),
-            ..
-        } = change
-        else {
-            return Err(JsonRpcError::invalid_params(
-                "Cached batch preview contains a change without a file_path",
-            ));
+        let owner = batch_owner(change)?;
+        let Some(expected_owner) = owners.get(owner) else {
+            return Err(JsonRpcError::invalid_params(format!(
+                "Cached batch preview for '{owner}' lacks an owner binding — request a new LeIndex [Edit Preview]."
+            )));
         };
         let canonical = validate_file_within_project(owner, project_root)?;
+        if &canonical != expected_owner {
+            return Err(JsonRpcError::invalid_params(format!(
+                "Cached batch preview is stale for '{owner}' (file target changed since preview) — request a new LeIndex [Edit Preview]."
+            )));
+        }
         if let Some((_, _, owned)) = groups.iter_mut().find(|(c, _, _)| c == &canonical) {
             owned.push(change);
         } else {
-            groups.push((canonical, owner.clone(), vec![change]));
+            groups.push((canonical, owner.to_string(), vec![change]));
         }
     }
 
@@ -198,13 +239,15 @@ pub(crate) async fn resolve_batch_from_changes(
     Ok(BatchEditPlan { files })
 }
 
-/// Write every file of a validated plan, all-or-nothing.
+/// Write every file of a validated plan, with best-effort rollback.
 ///
 /// 1. Every file is re-read and compared against its previewed `original`;
 ///    any drift rejects the whole batch BEFORE the first write.
 /// 2. Files are written through the atomic (temp + persist) writer in plan
-///    order. A write failure restores the already-written files to their
-///    original bytes before erroring; restore failures are reported.
+///    order. On failure, restore earlier files only if they still contain
+///    the bytes this batch wrote. Report any skipped or failed restores.
+///    The compare and replacement are not atomic together: an independent
+///    writer can still change a file between those two operations.
 pub(crate) async fn apply_batch_atomic(plan: &BatchEditPlan) -> Result<(), JsonRpcError> {
     for file in &plan.files {
         let current = tokio::fs::read(&file.canonical_path).await.map_err(|e| {
@@ -245,8 +288,9 @@ pub(crate) async fn apply_batch_atomic(plan: &BatchEditPlan) -> Result<(), JsonR
             if let Err(error) = result {
                 let mut failed_restores = Vec::new();
                 for &done in written.iter().rev() {
-                    let (prev_path, _, prev_expected) = &writes[done];
-                    if let Err(restore_error) = crate::edit::atomic_write(prev_path, prev_expected)
+                    let (prev_path, prev_modified, prev_original) = &writes[done];
+                    if let Err(restore_error) =
+                        write_with_expected(prev_path, prev_original, prev_modified)
                     {
                         failed_restores.push(format!("{} ({restore_error})", prev_path.display()));
                     }
@@ -270,21 +314,12 @@ pub(crate) async fn apply_batch_atomic(plan: &BatchEditPlan) -> Result<(), JsonR
     }
 }
 
-/// Atomic write guarded by expected prior content. Returns `Err` when the
-/// file drifted since the preview (the write is NOT attempted) or when the
-/// write itself fails.
-fn write_with_expected(target: &PathBuf, data: &[u8], expected: &[u8]) -> std::io::Result<()> {
-    if target.exists() {
-        let current = std::fs::read(target)?;
-        if current != expected {
-            return Err(std::io::Error::other(
-                "file content changed since preview (drift detected at write time)",
-            ));
-        }
-    } else if !expected.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "file disappeared since preview",
+/// Replace an existing file only if its current bytes match the expected
+/// state. Used for both the forward edit and its reverse on rollback.
+fn write_with_expected(target: &Path, data: &[u8], expected: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(target)? != expected {
+        return Err(std::io::Error::other(
+            "file content changed on disk (drift detected before write)",
         ));
     }
     crate::edit::atomic_write(target, data)
@@ -299,13 +334,13 @@ struct BatchWriteFailure {
 impl BatchWriteFailure {
     fn into_json_rpc_error(self) -> JsonRpcError {
         let mut message = format!(
-            "Batch write failed at '{}' (earlier files rolled back): {}",
+            "Batch write failed at '{}': {}",
             self.target.display(),
             self.error
         );
         if !self.failed_restores.is_empty() {
             message.push_str(&format!(
-                " — WARNING: restoring earlier files failed for: {}",
+                " — WARNING: rollback incomplete; not restored: {}",
                 self.failed_restores.join(", ")
             ));
         }
@@ -497,6 +532,76 @@ mod test {
         assert!(plan.files[0].modified.contains("fn uno_renamed()"));
     }
 
+    #[test]
+    fn test_batch_restore_writes_only_over_its_own_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "batch edit").unwrap();
+        write_with_expected(&path, b"original", b"batch edit").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+
+        std::fs::write(&path, "newer edit").unwrap();
+        assert!(write_with_expected(&path, b"original", b"batch edit").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer edit");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_with_expected(&path, b"original", b"").is_err());
+        assert!(!path.exists(), "rollback must not recreate a removed file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cached_batch_rejects_an_owner_retargeted_inside_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "alpha\nbeta\n";
+        for file in ["one.txt", "two.txt"] {
+            std::fs::write(dir.path().join(file), original).unwrap();
+        }
+        let alias = dir.path().join("selected.txt");
+        std::os::unix::fs::symlink("one.txt", &alias).unwrap();
+        let plan = resolve_batch(
+            &serde_json::json!([
+                {"file_path": "selected.txt", "type": "replace_text", "old_text": "alpha", "new_text": "first"},
+                {"file_path": "two.txt", "type": "replace_text", "old_text": "beta", "new_text": "second"}
+            ]),
+            None,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let owners = plan.cached_owners().unwrap();
+        let cached: Vec<_> = plan.files.iter().flat_map(|f| f.changes.clone()).collect();
+        let hashes = plan
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.canonical_path.to_string_lossy().to_string(),
+                    blake3::hash(f.original.as_bytes()).to_hex().to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            resolve_batch_from_changes(&cached, &hashes, &owners, dir.path())
+                .await
+                .is_ok()
+        );
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink("two.txt", &alias).unwrap();
+        let result = resolve_batch_from_changes(&cached, &hashes, &owners, dir.path()).await;
+        let Err(error) = result else {
+            panic!("retargeted preview must be rejected")
+        };
+        assert!(error.message.contains("file target changed"), "{error:?}");
+        for file in ["one.txt", "two.txt"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(file)).unwrap(),
+                original
+            );
+        }
+    }
+
     /// §4.3: replay against a cached preview with a stale or missing
     /// integrity hash is rejected before anything is planned.
     #[tokio::test]
@@ -517,24 +622,25 @@ mod test {
         )
         .unwrap();
         let key = f1.to_string_lossy().to_string();
+        let owners = HashMap::from([(key.clone(), f1.canonicalize().unwrap())]);
+        let key = f1.canonicalize().unwrap().to_string_lossy().to_string();
         let hash = blake3::hash(b"fn one() {}\n").to_hex().to_string();
 
         // Missing hash → reject.
         let result =
-            resolve_batch_from_changes(&changes, &std::collections::HashMap::new(), dir.path())
-                .await;
+            resolve_batch_from_changes(&changes, &HashMap::new(), &owners, dir.path()).await;
         assert!(result.is_err(), "missing integrity hash must reject replay");
 
         // Stale hash (file changed since preview) → reject.
         std::fs::write(&f1, "fn one() {}\n// drifted\n").unwrap();
         let stale = std::collections::HashMap::from([(key.clone(), hash.clone())]);
-        let result = resolve_batch_from_changes(&changes, &stale, dir.path()).await;
+        let result = resolve_batch_from_changes(&changes, &stale, &owners, dir.path()).await;
         assert!(result.is_err(), "stale integrity hash must reject replay");
 
         // Matching hash → plan resolves and replays onto the previewed bytes.
         std::fs::write(&f1, "fn one() {}\n").unwrap();
         let fresh = std::collections::HashMap::from([(key, hash)]);
-        let plan = resolve_batch_from_changes(&changes, &fresh, dir.path())
+        let plan = resolve_batch_from_changes(&changes, &fresh, &owners, dir.path())
             .await
             .expect("matching hash must replay");
         assert_eq!(plan.files.len(), 1);
@@ -594,7 +700,8 @@ mod test {
                 blake3::hash(file.original.as_bytes()).to_hex().to_string(),
             );
         }
-        let replayed = resolve_batch_from_changes(&cached, &hashes, dir.path())
+        let owners = plan.cached_owners().unwrap();
+        let replayed = resolve_batch_from_changes(&cached, &hashes, &owners, dir.path())
             .await
             .expect("token-only apply must accept the cached changes");
         assert_eq!(replayed.files.len(), 2);

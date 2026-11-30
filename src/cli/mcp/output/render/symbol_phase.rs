@@ -266,19 +266,20 @@ fn render_test_targets(data: &Value, color: bool) -> String {
     for entry in entries {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let file = entry.get("file").and_then(|v| v.as_str()).unwrap_or("");
-        let command = entry.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        out.push_str(&format!(
-            "    → {}{}{} {}{}{}\n        {}{}{}\n",
-            if color { LIGHT_CYAN } else { "" },
-            name,
-            if color { RESET } else { "" },
-            if color { DIM } else { "" },
-            file,
-            if color { RESET } else { "" },
-            if color { DIM } else { "" },
-            command,
-            if color { RESET } else { "" },
-        ));
+        let dim = if color { DIM } else { "" };
+        let reset = if color { RESET } else { "" };
+        let cyan = if color { LIGHT_CYAN } else { "" };
+        out.push_str(&format!("    → {cyan}{name}{reset} {dim}{file}{reset}\n"));
+        if let Some(command) = entry.get("command").and_then(Value::as_str) {
+            out.push_str(&format!("        {dim}{command}{reset}\n"));
+        } else if let Some(reason) = entry.get("command_unavailable").and_then(Value::as_str) {
+            out.push_str(&format!("        {dim}No exact command: {reason}{reset}\n"));
+            if let Some(candidates) = entry.get("pytest_candidates").and_then(Value::as_array) {
+                for id in candidates.iter().filter_map(Value::as_str) {
+                    out.push_str(&format!("          {dim}{id}{reset}\n"));
+                }
+            }
+        }
     }
     if data
         .get("tests_truncated")

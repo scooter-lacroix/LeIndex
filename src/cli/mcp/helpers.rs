@@ -160,10 +160,12 @@ pub(crate) fn wrap_live_with_meta(result: Value, project_root: &std::path::Path)
 /// the project write lock can neither block the read nor attach its state.
 /// Lane A's `wrap_*` functions are untouched; this is the read-path variant
 /// the SPEC assigns to E.
-pub(crate) fn wrap_read_live_meta(mut result: Value, project_root: &std::path::Path) -> Value {
-    let storage_path = crate::cli::leindex::resolve_existing_storage_path(project_root)
-        .unwrap_or_else(|| project_root.join(".leindex"));
-    let health = crate::cli::index_freshness::load_health(&storage_path);
+pub(crate) fn wrap_read_live_meta(mut result: Value, project_root: Option<&Path>) -> Value {
+    let health = project_root.and_then(|root| {
+        let storage_path = crate::cli::leindex::resolve_existing_storage_path(root)
+            .unwrap_or_else(|| root.join(".leindex"));
+        crate::cli::index_freshness::load_health(&storage_path)
+    });
     // `None` means the index state is UNKNOWN: no health snapshot exists, the
     // component is not loaded, is still initialising, or this build cannot
     // provide it. None of those establish freshness, and a live read says

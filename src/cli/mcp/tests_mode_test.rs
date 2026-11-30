@@ -17,6 +17,17 @@ fn node(name: &str, file: &str, language: &str, byte_range: (usize, usize)) -> N
     }
 }
 
+fn command_for(
+    node: &Node,
+    line: Option<usize>,
+    source: Option<&crate::cli::mcp::call_sites::FileSource>,
+) -> String {
+    match super::command_for(node, line, source) {
+        TestCommand::Runnable(command) => command,
+        other => panic!("expected runnable command, got {other:?}"),
+    }
+}
+
 /// A real tempdir manifest, so `cargo_package`'s nearest-ancestor walk has
 /// something true to find — the command must carry the real crate name.
 fn manifest_dir(name: &str) -> tempfile::TempDir {
@@ -780,13 +791,25 @@ fn test_pytest_same_named_methods_in_different_classes_are_disambiguated() {
     );
     // Offset 0 lands on the class header, not a definition: the id must
     // NOT be guessed — both candidates are disclosed instead.
-    let ambiguous = command_for(&at(0), Some(1), Some(&src));
-    assert!(
-        ambiguous.starts_with("pytest (ambiguous pytest id for test_shared"),
-        "ambiguous: {ambiguous}"
+    let target = TestTarget {
+        name: "test_shared".into(),
+        file: shown.clone(),
+        kind: "function".into(),
+        line: Some(1),
+        call_depth: 1,
+        evidence: "name convention",
+        command: super::command_for(&at(0), Some(1), Some(&src)),
+    };
+    let json = target.to_json();
+    assert!(json.get("command").is_none(), "{json}");
+    assert_eq!(json["command_unavailable"], "ambiguous pytest node ID");
+    assert_eq!(
+        json["pytest_candidates"],
+        serde_json::json!([
+            format!("{shown}::TestFirst::test_shared"),
+            format!("{shown}::TestSecond::test_shared"),
+        ])
     );
-    assert!(ambiguous.contains(&format!("{shown}::TestFirst::test_shared")));
-    assert!(ambiguous.contains(&format!("{shown}::TestSecond::test_shared")));
 
     // Execute the generated command with real pytest (if installed) on a
     // failing FIRST definition: the intended test must be the one that
@@ -807,9 +830,9 @@ fn test_pytest_same_named_methods_in_different_classes_are_disambiguated() {
         let failing_src = parse_python(&failing);
         let command = command_for(&at(first + "def ".len()), Some(2), Some(&failing_src));
         assert_eq!(command, format!("pytest {shown}::TestFirst::test_shared"));
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
+        let out = std::process::Command::new("python3")
+            .args(["-m", "pytest"])
+            .arg(command.strip_prefix("pytest ").unwrap())
             .current_dir(dir.path())
             .output()
             .expect("pytest runnable");
@@ -838,7 +861,7 @@ fn test_lib_target_survives_a_coexisting_bin_target() {
     let dir = manifest_dir("both");
     std::fs::write(
         dir.path().join("Cargo.toml"),
-        "[package]\nname = \"both\"\nversion = \"0.1.0\"\n\n\
+        "[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
              [lib]\npath = \"core/api.rs\"\n\n\
              [[bin]]\nname = \"runner\"\npath = \"src/entry.rs\"\n",
     )
@@ -893,4 +916,200 @@ fn test_cargo_package_reads_nearest_manifest() {
     assert_eq!(name.as_deref(), Some("fixture_pkg"));
     // A path with no manifest above it yields None.
     assert_eq!(cargo_package("/definitely/not/a/crate/x.rs"), None);
+}
+
+/// Assert actual execution as well as successful exit: a wrong exact
+/// selector otherwise passes with zero tests.
+fn assert_rust_command_runs_one(dir: &tempfile::TempDir, command: &str) {
+    let output =
+        std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(command.split_whitespace().skip(1))
+            .arg("--quiet")
+            .env_remove("CARGO_TARGET_DIR")
+            .current_dir(dir.path())
+            .output()
+            .expect("run the dependency-free fixture with Cargo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{command}\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn test_path_attributes_obey_the_declaring_and_inline_directories() {
+    let dir = manifest_dir("module_paths");
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("fixtures")).unwrap();
+    std::fs::write(src.join("lib.rs"), "mod outer;\n").unwrap();
+    std::fs::write(
+        src.join("outer.rs"),
+        "#[path = \"checks.rs\"] mod aliased;\n\
+         #[path = \"fixtures\"] mod inline { mod fixture; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("checks.rs"),
+        "mod nested;\n#[test] fn test_check() {}\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("nested.rs"), "#[test] fn test_nested() {}\n").unwrap();
+    std::fs::write(
+        src.join("fixtures/fixture.rs"),
+        "#[test] fn test_fixture() {}\n",
+    )
+    .unwrap();
+
+    for (file, name, path) in [
+        ("checks.rs", "test_check", "outer::aliased::test_check"),
+        (
+            "nested.rs",
+            "test_nested",
+            "outer::aliased::nested::test_nested",
+        ),
+        (
+            "fixtures/fixture.rs",
+            "test_fixture",
+            "outer::inline::fixture::test_fixture",
+        ),
+    ] {
+        let command = command_for_test_in(&dir, file, name);
+        assert_eq!(
+            command,
+            format!("cargo test -p module_paths --lib {path} -- --exact")
+        );
+        assert_rust_command_runs_one(&dir, &command);
+    }
+}
+
+#[test]
+fn test_cargo_excludes_name_collisions_and_uses_features_for_binary_only_tests() {
+    let dir = manifest_dir("owner");
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"owner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\ncli = []\n\
+         [[bin]]\nname = \"worker\"\npath = \"src/worker_entry.rs\"\nrequired-features = [\"cli\"]\n\
+         [[bin]]\nname = \"owner\"\npath = \"src/owner_entry.rs\"\nrequired-features = [\"cli\"]\n",
+    )
+    .unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "#[path = \"bin/worker.rs\"] mod worker_tests;\n\
+         #[path = \"main.rs\"] mod main_tests;\n\
+         mod shared;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("bin/worker.rs"),
+        "#[test] fn test_in_worker_file() {}\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("main.rs"), "#[test] fn test_in_main_file() {}\n").unwrap();
+    std::fs::write(src.join("shared.rs"), "#[test] fn test_shared() {}\n").unwrap();
+    std::fs::write(
+        src.join("worker_entry.rs"),
+        "mod shared;\nfn main() {}\n#[test] fn test_binary_only() {}\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("owner_entry.rs"), "fn main() {}\n").unwrap();
+
+    for (file, name, selector) in [
+        (
+            "bin/worker.rs",
+            "test_in_worker_file",
+            "--lib worker_tests::test_in_worker_file",
+        ),
+        (
+            "main.rs",
+            "test_in_main_file",
+            "--lib main_tests::test_in_main_file",
+        ),
+        ("shared.rs", "test_shared", "--lib shared::test_shared"),
+        (
+            "worker_entry.rs",
+            "test_binary_only",
+            "--features cli --bin worker test_binary_only",
+        ),
+    ] {
+        let command = command_for_test_in(&dir, file, name);
+        assert_eq!(
+            command,
+            format!("cargo test -p owner {selector} -- --exact")
+        );
+        assert_rust_command_runs_one(&dir, &command);
+    }
+}
+
+#[test]
+fn test_truncation_requires_withholding_another_classified_test() {
+    let dir = manifest_dir("cap");
+    let mut pdg = ProgramDependenceGraph::new();
+    let add = |pdg: &mut ProgramDependenceGraph, name: &str| {
+        pdg.add_node(node(name, "/missing.rs", "rust", (0, 1)))
+    };
+    let target = add(&mut pdg, "target");
+    let test = add(&mut pdg, "test_direct");
+    let helper = add(&mut pdg, "ordinary_helper");
+    pdg.add_call_edges(vec![(test, target), (helper, test)]);
+    let mut cache = crate::cli::mcp::call_sites::SourceCache::new(dir.path());
+    let (tests, truncated) = tests_for(&pdg, target, 2, &mut cache, 1);
+    assert_eq!(tests.len(), 1);
+    assert!(
+        !truncated,
+        "only an ordinary caller follows the filled page"
+    );
+
+    let second = add(&mut pdg, "test_indirect");
+    pdg.add_call_edges(vec![(second, test)]);
+    let (tests, truncated) = tests_for(&pdg, target, 2, &mut cache, 1);
+    assert_eq!(tests.len(), 1);
+    assert!(truncated, "a qualifying indirect caller is withheld");
+}
+
+#[test]
+fn test_rust_2015_bin_autodiscovery_default_depends_on_explicit_bins() {
+    for edition in ["", "edition = \"2015\"\n"] {
+        let dir = manifest_dir("edition");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("bin/extra.rs"), "fn main() {}\n").unwrap();
+        let package = format!("[package]\nname = \"edition\"\nversion = \"0.1.0\"\n{edition}");
+        std::fs::write(dir.path().join("Cargo.toml"), &package).unwrap();
+        assert_eq!(cargo_targets(dir.path()).len(), 1);
+        std::fs::write(src.join("entry.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            format!("{package}[[bin]]\nname = \"entry\"\npath = \"src/entry.rs\"\n"),
+        )
+        .unwrap();
+        let targets = cargo_targets(dir.path());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, src.join("entry.rs"));
+    }
+}
+
+#[test]
+fn test_cargo_inherits_workspace_edition_for_binary_autodiscovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("member");
+    let src = package.join("src");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n[workspace.package]\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = \"inherited\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+         [[bin]]\nname = \"entry\"\npath = \"src/entry.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("entry.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(src.join("bin/extra.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(cargo_targets(&package).len(), 2);
 }

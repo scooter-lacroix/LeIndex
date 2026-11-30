@@ -515,6 +515,7 @@ async fn test_edit_cache_rejects_oversized() {
         }],
         timestamp: chrono::Utc::now(),
         original_hashes: std::collections::HashMap::new(),
+        batch_owners: std::collections::HashMap::new(),
     };
 
     let result = cache
@@ -547,6 +548,7 @@ async fn test_edit_cache_total_cap_enforced() {
             }],
             timestamp: chrono::Utc::now(),
             original_hashes: std::collections::HashMap::new(),
+            batch_owners: std::collections::HashMap::new(),
         };
         let result = cache
             .set(temp_dir.path(), entry)

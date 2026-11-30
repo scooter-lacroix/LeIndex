@@ -1,12 +1,10 @@
 //! Stable continuation tokens for the list-returning tools (brief §6.8).
 //!
 //! A `next` token lets a caller page on without re-sending the query: the
-//! token encodes a hash of the original call's arguments plus the next
-//! offset, and the arguments themselves are kept in a process-local store.
-//! The token is opaque — callers pass it back verbatim; decoding it by hand
-//! is neither supported nor needed, and a token whose hash does not match
-//! anything in the store is rejected as stale instead of silently re-running
-//! a different query.
+//! token identifies one immutable snapshot of the query, next offset and
+//! any per-file resume cursors in a process-local store. The token is opaque:
+//! callers pass it back verbatim. An evicted snapshot is stale rather than
+//! silently replayed as a different page.
 //!
 //! Deliberate limits, both documented in the schemas:
 //! * the store lives in the serving process, so tokens survive across MCP
@@ -14,91 +12,71 @@
 //! * `offset` keeps working unchanged — a caller who prefers explicit
 //!   offsets never needs a token.
 
+use lru::LruCache;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::hash::{BuildHasher, RandomState};
+use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Continuations kept at once. LRU: the oldest entry is evicted when the
-/// cap is hit, and a `next` past eviction is a stale-token error telling
-/// the caller to re-send the query.
+/// Maximum number of live snapshots, even for one repeatedly paged query.
+/// At capacity the oldest issuance is evicted; replay does not extend its
+/// lifetime or refresh its insertion order.
 const STORE_CAP: usize = 256;
 /// How long a stored continuation stays resumable.
 const STORE_TTL: Duration = Duration::from_secs(3600);
 
+const MALFORMED_TOKEN: &str = "malformed next token; re-send the query";
+const STALE_TOKEN: &str =
+    "next token is stale or from another process; re-send the query with offset";
+
 struct Store {
-    /// issue-order of hashes, oldest first, for LRU eviction.
-    order: Vec<u64>,
-    entries: HashMap<u64, Entry>,
+    token_hasher: RandomState,
+    issued: u64,
+    entries: LruCache<u128, Entry>,
+}
+
+impl Store {
+    fn new() -> Self {
+        Self {
+            token_hasher: RandomState::new(),
+            issued: 0,
+            entries: LruCache::new(NonZeroUsize::new(STORE_CAP).unwrap()),
+        }
+    }
+
+    fn next_id(&mut self) -> Option<u128> {
+        self.issued = self.issued.checked_add(1)?;
+        // The sequence never repeats within this store, and the keyed high
+        // bits separate equal sequences issued by other serving processes.
+        let namespace = self.token_hasher.hash_one(self.issued);
+        Some((u128::from(namespace) << 64) | u128::from(self.issued))
+    }
 }
 
 struct Entry {
     tool: &'static str,
-    args: Value,
-    /// Per-file resume cursors keyed by the token's `next_offset`: a page
-    /// issues several tokens for the same query (one per offset), and each
-    /// token must replay the cursor state that was current when IT was
-    /// issued — a later page for the same query must not overwrite the
-    /// cursors an earlier token still needs.
-    cursors: HashMap<usize, Value>,
+    snapshot: Continuation,
     at: Instant,
 }
 
 fn store() -> &'static Mutex<Store> {
-    static STORE: std::sync::LazyLock<Mutex<Store>> = std::sync::LazyLock::new(|| {
-        Mutex::new(Store {
-            order: Vec::new(),
-            entries: HashMap::new(),
-        })
-    });
+    static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new()));
     &STORE
 }
 
-/// A fresh, caller-owned store.
-///
-/// The production store is process-wide, so a test that CHURNS past
-/// `STORE_CAP` evicts other tests' live continuations — which showed up as an
-/// intermittent stale-token failure in the handlers' own paging tests.
-/// Eviction tests therefore run against an instance of their own; every other
-/// caller keeps using [`store`].
-#[cfg(test)]
-fn empty_store() -> Store {
-    Store {
-        order: Vec::new(),
-        entries: HashMap::new(),
-    }
-}
-
-/// The arguments a continuation replays: the original call minus the paging
-/// keys, which the token itself carries. `resume_cursors` is a paging key
-/// too: the token owns the per-file resume state (§4.2e/§6.8), and a stable
-/// query hash must not churn with it.
+/// The original query minus the paging keys owned by the snapshot.
 const PAGING_KEYS: &[&str] = &["offset", "next_offset", "next", "resume_cursors"];
 
-fn hash_args(tool: &str, args: &Value) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    // The tool is part of the identity: the same query arguments issued by
-    // two different tools must occupy separate store entries, or one tool's
-    // token could resolve into the other tool's entry (and be rejected as
-    // wrong-tool — or, worse, overwrite the other tool's live continuation).
-    let mut hasher = DefaultHasher::new();
-    tool.hash(&mut hasher);
-    args.to_string().hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Strip paging keys and normalise the shape so a hash depends only on the
-/// query, not on how the caller spelled the previous page's position.
-fn continuation_args(args: &Value) -> Value {
-    let mut object = match args {
-        Value::Object(map) => map.clone(),
-        _ => return Value::Null,
-    };
-    for key in PAGING_KEYS {
-        object.remove(*key);
-    }
-    Value::Object(object)
+fn continuation_args(args: &Value) -> Option<Value> {
+    let object = args.as_object()?;
+    Some(Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| !PAGING_KEYS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    ))
 }
 
 /// Issue a continuation token for `tool` at `next_offset`. The stored
@@ -131,48 +109,33 @@ fn issue_in(
     next_offset: usize,
     cursors: &Value,
 ) -> String {
-    let stored = continuation_args(args);
-    if stored.is_null() {
+    let Some(args) = continuation_args(args) else {
         return String::new();
-    }
-    let hash = hash_args(tool, &stored);
+    };
+    let snapshot = Continuation {
+        args,
+        offset: next_offset,
+        cursors: cursors.clone(),
+    };
     let Ok(mut guard) = store.lock() else {
         return String::new();
     };
-    if !guard.entries.contains_key(&hash) {
-        guard.order.push(hash);
-        if guard.order.len() > STORE_CAP {
-            let oldest = guard.order.remove(0);
-            guard.entries.remove(&oldest);
-        }
-    } else if let Some(position) = guard.order.iter().position(|known| *known == hash) {
-        // Re-use refreshes recency: without this, a token re-issued for the
-        // same query keeps its original insertion slot and a hot entry can be
-        // evicted as "oldest" while it is the one being paged through. Move it
-        // to the back — the LRU is now actually least-RECENTLY-used.
-        let recent = guard.order.remove(position);
-        guard.order.push(recent);
-    }
-    let mut cursors_by_offset = guard
-        .entries
-        .get(&hash)
-        .map(|entry| entry.cursors.clone())
-        .unwrap_or_default();
-    cursors_by_offset.insert(next_offset, cursors.clone());
-    guard.entries.insert(
-        hash,
+    let Some(id) = guard.next_id() else {
+        return String::new();
+    };
+    guard.entries.put(
+        id,
         Entry {
             tool,
-            args: stored,
-            cursors: cursors_by_offset,
+            snapshot,
             at: Instant::now(),
         },
     );
-    format!("{hash:016x}.{next_offset}")
+    format!("{id:032x}.{next_offset}")
 }
 
 /// A continuation recovered from a token.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Continuation {
     /// The stored arguments (no paging keys); merge the caller's
     /// `project_path` (and any other explicit overrides) over this.
@@ -184,7 +147,7 @@ pub struct Continuation {
     pub cursors: Value,
 }
 
-/// Resolve a token issued by `tool`. `None` with a reason when the token is
+/// Resolve a token issued by `tool`. Return an error with a reason when it is
 /// stale, truncated, or was issued by a different tool — the caller gets an
 /// actionable message instead of a silently different query.
 pub fn resume(tool: &'static str, token: &str) -> Result<Continuation, String> {
@@ -197,22 +160,12 @@ fn resume_in(
     tool: &'static str,
     token: &str,
 ) -> Result<Continuation, String> {
-    let (hash_part, offset_part) = token
-        .split_once('.')
-        .ok_or_else(|| "malformed next token; re-send the query".to_string())?;
-    let hash = u64::from_str_radix(hash_part, 16)
-        .map_err(|_| "malformed next token; re-send the query".to_string())?;
-    let offset: usize = offset_part
-        .parse()
-        .map_err(|_| "malformed next token; re-send the query".to_string())?;
+    let (id, offset) = parse_token(token)?;
     let Ok(mut guard) = store.lock() else {
         return Err("continuation store unavailable; re-send the query".to_string());
     };
-    let Some(entry) = guard.entries.get(&hash) else {
-        return Err(
-            "next token is stale or from another process; re-send the query with offset"
-                .to_string(),
-        );
+    let Some(entry) = guard.entries.peek(&id) else {
+        return Err(STALE_TOKEN.to_string());
     };
     if entry.tool != tool {
         return Err(format!(
@@ -221,22 +174,37 @@ fn resume_in(
         ));
     }
     if entry.at.elapsed() > STORE_TTL {
-        guard.entries.remove(&hash);
-        // The eviction order must not keep a dead slot: a later reissue of
-        // the same query would push a fresh hash onto `order` again, and if
-        // the stale slot were still there, churn could evict the fresh entry
-        // through it.
-        if let Some(position) = guard.order.iter().position(|known| *known == hash) {
-            guard.order.remove(position);
-        }
+        guard.entries.pop(&id);
         return Err("next token expired; re-send the query".to_string());
     }
-    let cursors = entry.cursors.get(&offset).cloned().unwrap_or(Value::Null);
-    Ok(Continuation {
-        args: entry.args.clone(),
-        offset,
-        cursors,
-    })
+    if entry.snapshot.offset != offset {
+        return Err("next token offset does not match; re-send the query".to_string());
+    }
+    Ok(entry.snapshot.clone())
+}
+
+fn parse_token(token: &str) -> Result<(u128, usize), String> {
+    let (id_part, offset_part) = token
+        .split_once('.')
+        .ok_or_else(|| MALFORMED_TOKEN.to_string())?;
+    if !id_part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !offset_part.bytes().all(|byte| byte.is_ascii_digit())
+        || (offset_part.len() > 1 && offset_part.starts_with('0'))
+    {
+        return Err(MALFORMED_TOKEN.to_string());
+    }
+    let offset = offset_part
+        .parse()
+        .map_err(|_| MALFORMED_TOKEN.to_string())?;
+    match id_part.len() {
+        // Tokens from the hash-based store predate snapshot identities.
+        16 => Err(STALE_TOKEN.to_string()),
+        32 => {
+            let id = u128::from_str_radix(id_part, 16).map_err(|_| MALFORMED_TOKEN.to_string())?;
+            Ok((id, offset))
+        }
+        _ => Err(MALFORMED_TOKEN.to_string()),
+    }
 }
 
 /// Merge a resumed continuation with the caller's arguments: the stored
@@ -265,20 +233,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The continuation store is process-wide, so the tests in this module
-    /// would otherwise evict each other's entries (the LRU test deliberately
-    /// churns past `STORE_CAP`). One lock per test keeps the store's contents
-    /// deterministic.
-    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     #[test]
     fn test_next_token_round_trips_query_and_offset() {
-        let _guard = test_guard();
         let args = json!({"pattern": "needle", "project_path": "/tmp/p", "offset": 0});
         let token = issue("leindex_find", &args, 50);
         let resumed = resume("leindex_find", &token).expect("fresh token resumes");
@@ -292,7 +248,6 @@ mod tests {
 
     #[test]
     fn test_resume_rejects_foreign_and_stale_tokens() {
-        let _guard = test_guard();
         let args = json!({"pattern": "needle"});
         let token = issue("leindex_find", &args, 10);
         let error = resume("leindex_structural", &token).unwrap_err();
@@ -303,7 +258,6 @@ mod tests {
 
     #[test]
     fn test_merge_overlay_keeps_query_and_takes_token_offset() {
-        let _guard = test_guard();
         let stored = json!({"pattern": "needle", "case": "smart"});
         let caller = json!({"project_path": "/elsewhere", "offset": 999, "next": "x"});
         let merged = merge(&stored, &caller, 25, &Value::Null);
@@ -315,7 +269,6 @@ mod tests {
 
     #[test]
     fn test_cursors_round_trip_through_issue_and_merge() {
-        let _guard = test_guard();
         let args = json!({"pattern": "needle", "per_file_cap": 20});
         let cursors = json!({"0:src/a.rs": 20, "0:src/b.rs": 20});
         let token = issue_with_cursors("leindex_find", &args, 20, &cursors);
@@ -339,70 +292,6 @@ mod tests {
         assert!(merged_plain.get("resume_cursors").is_none());
     }
 
-    /// Re-issuing a token for the SAME query must refresh its recency.
-    ///
-    /// Regression (integration review, F6): `issue` only appended to `order`
-    /// for a hash it had never seen, so a caller paging through one query kept
-    /// the entry at its ORIGINAL insertion slot — it was the first thing
-    /// evicted while actively in use.
-    ///
-    /// The structure matters: the hot hash is re-issued WHILE IT IS STILL
-    /// PRESENT (the only way the refresh branch runs), then a full cap of
-    /// distinct insertions follows. A twin store takes the identical setup
-    /// WITHOUT the re-issue, and the same churn must evict it — that control
-    /// is what makes this test fail if the refresh branch is deleted (an
-    /// earlier version re-issued only after eviction, took the INSERT branch,
-    /// and passed with the fix removed).
-    ///
-    /// Each store is a private instance ([`empty_store`]), so the churn cannot
-    /// evict another test's live continuation from the process-wide store.
-    #[test]
-    fn test_reissue_refreshes_lru_position_of_an_existing_hash() {
-        let args = json!({ "pattern": "hot-query" });
-        // `tag` keeps each churn's hashes distinct: re-inserting the SAME
-        // filler names would take the refresh branch and churn nothing.
-        let churn = |store: &Mutex<Store>, tag: &str| {
-            for index in 0..STORE_CAP - 1 {
-                issue_in(
-                    store,
-                    "leindex_find",
-                    &json!({ "pattern": format!("{tag}-{index}") }),
-                    10,
-                    &Value::Null,
-                );
-            }
-        };
-
-        // Twin A: hot entry issued, then RE-ISSUED while still present (the
-        // only way the refresh branch runs).
-        let refreshed_store = Mutex::new(empty_store());
-        issue_in(&refreshed_store, "leindex_find", &args, 10, &Value::Null);
-        churn(&refreshed_store, "first");
-        let token = issue_in(&refreshed_store, "leindex_find", &args, 20, &Value::Null);
-        churn(&refreshed_store, "second");
-
-        // Twin B (control): identical setup, NO re-issue — nothing refreshes
-        // the hot entry's position, so the same churn reaches it first.
-        let stale_store = Mutex::new(empty_store());
-        let stale_token = issue_in(&stale_store, "leindex_find", &args, 10, &Value::Null);
-        churn(&stale_store, "first");
-        churn(&stale_store, "second");
-
-        assert_eq!(
-            token.split('.').next(),
-            stale_token.split('.').next(),
-            "the same query keeps one hash"
-        );
-        assert!(
-            resume_in(&stale_store, "leindex_find", &stale_token).is_err(),
-            "control: without the refresh the entry is the oldest and the same churn evicts it"
-        );
-        assert!(
-            resume_in(&refreshed_store, "leindex_find", &token).is_ok(),
-            "the refreshed entry moved to the back, so a full cap of later insertions cannot evict it"
-        );
-    }
-
     /// #003: the same query arguments issued by two different tools must not
     /// share a store entry — each tool's token resolves only into its own
     /// continuation, and issuing one tool's token never corrupts the other's.
@@ -413,7 +302,7 @@ mod tests {
         let search_token = issue("leindex_search", &args, 10);
         assert_ne!(
             find_token, search_token,
-            "different tools must get different token hashes for the same query"
+            "different tools must get distinct tokens for the same query"
         );
         let resumed = resume("leindex_find", &find_token).expect("find token resumes");
         assert_eq!(resumed.args["pattern"], "needle");
@@ -439,6 +328,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_reissued_query_at_same_offset_keeps_both_cursor_snapshots() {
+        let store = Mutex::new(Store::new());
+        let args = json!({"pattern": "needle"});
+        let a = json!({"0:src/a.rs": 20});
+        let b = json!({"0:src/a.rs": 40, "0:src/b.rs": 5});
+        let first = issue_in(&store, "leindex_find", &args, 20, &a);
+        let second = issue_in(&store, "leindex_find", &args, 20, &b);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            resume_in(&store, "leindex_find", &first).unwrap().cursors,
+            a
+        );
+        assert_eq!(
+            resume_in(&store, "leindex_find", &second).unwrap().cursors,
+            b
+        );
+    }
+
+    #[test]
+    fn test_many_pages_of_one_query_evict_old_snapshots_at_the_store_cap() {
+        let store = Mutex::new(Store::new());
+        let args = json!({"pattern": "needle"});
+        let first = issue_in(&store, "leindex_find", &args, 0, &Value::Null);
+        let mut newest = String::new();
+        for offset in 1..=STORE_CAP {
+            newest = issue_in(
+                &store,
+                "leindex_find",
+                &args,
+                offset,
+                &json!({"0:a.rs": offset}),
+            );
+        }
+
+        assert_eq!(store.lock().unwrap().entries.len(), STORE_CAP);
+        let stale = resume_in(&store, "leindex_find", &first).unwrap_err();
+        assert!(stale.contains("stale"), "{stale}");
+        let resumed = resume_in(&store, "leindex_find", &newest).unwrap();
+        assert_eq!(resumed.offset, STORE_CAP);
+        assert_eq!(resumed.cursors, json!({"0:a.rs": STORE_CAP}));
+    }
+
+    #[test]
+    fn test_resume_rejects_offset_not_issued_with_the_snapshot() {
+        let store = Mutex::new(Store::new());
+        let args = json!({"pattern": "needle"});
+        let token = issue_in(&store, "leindex_find", &args, 20, &Value::Null);
+        let (id, _) = token.split_once('.').unwrap();
+
+        assert!(resume_in(&store, "leindex_find", &format!("{id}.30")).is_err());
+        assert!(resume_in(&store, "leindex_find", &format!("{id}.020")).is_err());
+        assert!(resume_in(&store, "leindex_find", &token).is_ok());
+    }
+
     /// #001: a caller cannot override the stored query when resuming — only
     /// `project_path` may change; anything else would silently alter the
     /// result stream the token was issued for.
@@ -460,55 +405,35 @@ mod tests {
         assert_eq!(merged["offset"], 25);
     }
 
-    /// #096: expiry removes BOTH the entry and its eviction-order slot, so a
-    /// reissued query cannot leave a duplicate slot that later churn evicts
-    /// the fresh entry through.
     #[test]
-    fn test_expired_entry_is_removed_from_the_eviction_order() {
-        let args = json!({ "pattern": "hot-query" });
-        let store = Mutex::new(empty_store());
+    fn test_legacy_and_foreign_store_tokens_are_stale() {
+        let store = Mutex::new(Store::new());
+        let other = Mutex::new(Store::new());
+        let args = json!({"pattern": "needle"});
         let token = issue_in(&store, "leindex_find", &args, 10, &Value::Null);
-        let hash_part = token.split('.').next().unwrap();
-        let hash = u64::from_str_radix(hash_part, 16).unwrap();
-        {
-            let mut guard = store.lock().unwrap();
-            if let Some(entry) = guard.entries.get_mut(&hash) {
-                entry.at = Instant::now() - STORE_TTL - Duration::from_secs(1);
-            }
-        }
-        assert!(
-            resume_in(&store, "leindex_find", &token).is_err(),
-            "the aged token expires"
-        );
-        {
-            let guard = store.lock().unwrap();
-            assert!(!guard.entries.contains_key(&hash), "expired entry removed");
-            assert!(
-                !guard.order.contains(&hash),
-                "no stale eviction slot remains"
-            );
-        }
+        issue_in(&other, "leindex_find", &args, 10, &Value::Null);
+
+        let old = resume_in(&store, "leindex_find", "0123456789abcdef.10").unwrap_err();
+        assert!(old.contains("stale"), "{old}");
+        let foreign = resume_in(&other, "leindex_find", &token).unwrap_err();
+        assert!(foreign.contains("stale"), "{foreign}");
+    }
+
+    #[test]
+    fn test_issuing_a_new_snapshot_does_not_refresh_the_old_snapshots_ttl() {
+        let args = json!({"pattern": "needle"});
+        let store = Mutex::new(Store::new());
+        let old = issue_in(&store, "leindex_find", &args, 10, &Value::Null);
+        let (id, _) = parse_token(&old).unwrap();
+        store.lock().unwrap().entries.peek_mut(&id).unwrap().at =
+            Instant::now() - STORE_TTL - Duration::from_secs(1);
         let fresh = issue_in(&store, "leindex_find", &args, 10, &Value::Null);
-        {
-            let guard = store.lock().unwrap();
-            assert_eq!(
-                guard.order.iter().filter(|known| **known == hash).count(),
-                1,
-                "reissuing after expiry must not duplicate the eviction slot"
-            );
-        }
-        for index in 0..STORE_CAP - 1 {
-            issue_in(
-                &store,
-                "leindex_find",
-                &json!({ "pattern": format!("filler-{index}") }),
-                10,
-                &Value::Null,
-            );
-        }
-        assert!(
-            resume_in(&store, "leindex_find", &fresh).is_ok(),
-            "the fresh entry survives churn"
-        );
+
+        let expired = resume_in(&store, "leindex_find", &old).unwrap_err();
+        assert!(expired.contains("expired"), "{expired}");
+        assert_eq!(store.lock().unwrap().entries.len(), 1);
+        let stale = resume_in(&store, "leindex_find", &old).unwrap_err();
+        assert!(stale.contains("stale"), "{stale}");
+        assert!(resume_in(&store, "leindex_find", &fresh).is_ok());
     }
 }
