@@ -23,8 +23,8 @@
 //! (`Shade::Dark`) matches that variant only. Or-patterns
 //! (`A | B`) count when ANY alternative names the target.
 //!
-//! The enclosing function is resolved from a prepass over function-like
-//! definitions in the same file, so every site renders as
+//! The enclosing function is resolved from the syntax ancestors of each retained
+//! site, so each site renders as
 //! `path:line  code  (in fn name)`.
 
 /// One usage site found in a file (path and budget fill added by the caller).
@@ -98,103 +98,107 @@ fn alternatives(candidate: &str) -> impl Iterator<Item = &str> {
 /// Names the target: exact, full-path, or last-segment match on a pattern
 /// text, all anchored to complete path segments.
 fn names_target(candidate: &str, query: &UsageQuery) -> bool {
-    let normalize = |s: &str| s.replace("::", ".");
-    let last = normalize(&query.last);
-    let full = query.full.as_ref().map(|full| {
-        normalize(full.trim())
-            .split('.')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    });
+    // Iterate from the terminal through the qualifiers without allocating a
+    // normalized copy of each candidate (which may be a multiline pattern).
+    fn suffix_segments(path: &str) -> impl Iterator<Item = &str> {
+        path.rsplit('.')
+            .flat_map(|part| part.rsplit("::"))
+            .filter(|part| !part.is_empty())
+    }
+
     alternatives(candidate).any(|alt| {
-        // A leading `::` is a crate-root absolute path, never a relative
-        // enum path; filtering empty segments below would erase the anomaly.
+        // Crate-root candidates are not approximated as relative names.
         if alt.starts_with("::") {
             return false;
         }
-        let cand = normalize(alt);
-        let segments: Vec<&str> = cand.split('.').filter(|s| !s.is_empty()).collect();
-        let Some(terminal) = segments.last() else {
+        let mut segments = suffix_segments(alt);
+        let Some(terminal) = segments.next() else {
             return false;
         };
-        let base = terminal == &last
-            || (query.is_whole_type()
-                && segments.len() >= 2
-                && segments[segments.len() - 2] == last);
-        if !base {
+        let enclosing = segments.next();
+        if terminal != query.last
+            && !(query.is_whole_type() && enclosing == Some(query.last.as_str()))
+        {
             return false;
         }
-        // Pattern evidence has two honesty tiers. A struct-literal name
-        // (`Foo { .. }`) or a full pattern node (`Shade::Dark`) carries its
-        // own path, so a bare last segment is fine. But a bare identifier
-        // token from inside a `matches!` token tree proves nothing about the
-        // enum, so whole-type and bare-token combinations are rejected —
-        // except when the query itself is qualified, where the token is all
-        // the evidence the grammar can give and the suffix rule below is the
-        // disclosed approximation.
-        if query.kind == UsageKind::Match && query.is_whole_type() && segments.len() == 1 {
+        if query.kind == UsageKind::Match && query.is_whole_type() && enclosing.is_none() {
             return false;
         }
-        match &full {
-            Some(full) => {
-                let full_seg: Vec<&str> = full.iter().map(String::as_str).collect();
-                // Whole segments in either qualification direction. The query
-                // may be MORE qualified than the source (`colors::Shade::Dark`
-                // must match a bare `Shade::Dark` site), so the candidate
-                // must be a complete suffix of the query; or the query may be
-                // LESS qualified than the source (`Shade::Dark` must match
-                // `crate::colors::Shade::Dark`), so the query must be a
-                // complete suffix of the candidate. Either way every segment
-                // the two paths share must agree, so `other::Shade::Dark` is
-                // still rejected for a `colors::Shade::Dark` query.
-                full_seg.ends_with(&segments[..]) || segments.ends_with(&full_seg[..])
-            }
-            None => true,
-        }
+        // The less-qualified path must agree with the complete suffix of the
+        // more-qualified path. Both iterators start at their terminal segment.
+        query.full.as_ref().is_none_or(|full| {
+            suffix_segments(full.trim())
+                .zip(suffix_segments(alt))
+                .all(|(q, actual)| q == actual)
+        })
     })
 }
 
-/// Function-like definition kinds per language, with the field naming them.
-fn enclosing_fns(
-    root: tree_sitter::Node<'_>,
-    text: &str,
-    language: &str,
-) -> Vec<(usize, usize, String)> {
-    let mut table = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let named = match language {
-            "rust" | "rs" => Some(("function_item", "name")),
-            "python" | "py" => Some(("function_definition", "name")),
-            "typescript" | "ts" | "javascript" | "js" => Some(("function_declaration", "name")),
-            _ => None,
-        };
-        if let Some((kind, field)) = named
-            && node.kind() == kind
-            && let Some(name_node) = node.child_by_field_name(field)
-            && let Ok(name) = name_node.utf8_text(text.as_bytes())
-        {
-            table.push((node.start_byte(), node.end_byte(), name.to_string()));
-            // Keep descending: a nested function is its own entry, and
-            // `enclosing_fn_at` picks the innermost match (largest start).
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::ops::ControlFlow;
+
+type ScanFlow = ControlFlow<ScanReason>;
+
+/// Source-order traversal without allocating a stack of siblings. A visitor
+/// can skip a subtree (e.g., literal tokens) or return a budget stop immediately.
+fn walk_nodes<'tree>(
+    root: tree_sitter::Node<'tree>,
+    mut visit: impl FnMut(tree_sitter::Node<'tree>) -> ControlFlow<ScanReason, bool>,
+) -> ScanFlow {
+    let mut cursor = root.walk();
+    loop {
+        if visit(cursor.node())? && cursor.goto_first_child() {
+            continue;
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
+        loop {
+            if cursor.node() == root {
+                return ControlFlow::Continue(());
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return ControlFlow::Continue(());
+            }
         }
     }
-    table.sort_unstable_by_key(|(start, _, _)| *start);
-    table
 }
 
-/// Innermost enclosing function name for a byte offset.
-fn enclosing_fn_at(table: &[(usize, usize, String)], byte: usize) -> Option<String> {
-    table
-        .iter()
-        .rev()
-        .find(|&&(start, end, _)| start <= byte && byte < end)
-        .map(|(_, _, name)| name.clone())
+fn node_text<'a>(text: &'a str, node: tree_sitter::Node<'_>) -> Option<&'a str> {
+    text.get(node.byte_range())
+}
+
+fn enclosing_fn(
+    mut node: tree_sitter::Node<'_>,
+    text: &str,
+    language: &str,
+    expired: &impl Fn() -> bool,
+) -> ControlFlow<ScanReason, Option<String>> {
+    let kind = match language {
+        "rust" | "rs" => "function_item",
+        "python" | "py" => "function_definition",
+        "typescript" | "ts" | "javascript" | "js" => "function_declaration",
+        _ => return ControlFlow::Continue(None),
+    };
+    while let Some(parent) = node.parent() {
+        if expired() {
+            return ControlFlow::Break(ScanReason::Deadline);
+        }
+        if parent.kind() == kind
+            && let Some(name) = parent.child_by_field_name("name")
+            && let Some(name) = node_text(text, name)
+        {
+            // Keep a generated identifier from dominating every retained row.
+            let mut chars = name.char_indices();
+            let display = chars
+                .nth(160)
+                .map_or_else(|| name.to_string(), |(end, _)| format!("{}…", &name[..end]));
+            return ControlFlow::Continue(Some(display));
+        }
+        node = parent;
+    }
+    ControlFlow::Continue(None)
 }
 
 /// True for tokens that must never count as pattern evidence inside a macro
@@ -206,339 +210,350 @@ fn token_tree_noise(kind: &str) -> bool {
     )
 }
 
-/// Collect construct sites (`kind=construct`) in one parsed file.
-fn collect_construct(
+/// A lightweight source position. Retaining a tree-sitter node lets us
+/// resolve its enclosing function only if the candidate survives the cap.
+#[derive(Clone, Copy)]
+struct Hit<'tree> {
+    node: tree_sitter::Node<'tree>,
+    byte: usize,
+    line: usize,
+    form: &'static str,
+}
+
+impl<'tree> Hit<'tree> {
+    fn at_node(node: tree_sitter::Node<'tree>, form: &'static str) -> Self {
+        Self {
+            node,
+            byte: node.start_byte(),
+            line: node.start_position().row + 1,
+            form,
+        }
+    }
+}
+
+struct FileScan<'a, 'tree, F> {
+    text: &'a str,
+    language: &'a str,
+    query: &'a UsageQuery,
+    expired: &'a F,
+    limit: usize,
+    // At most `limit - sites.len()` pending entries and one source-order
+    // representative of each (line, form). Helpers may look ahead inside the
+    // current subtree, so a later discovered candidate can replace our last.
+    pending: BTreeMap<(usize, usize, &'static str), Hit<'tree>>,
+    sites: Vec<UsageSite>,
+    overflow: bool,
+}
+
+impl<'tree, F: Fn() -> bool> FileScan<'_, 'tree, F> {
+    fn checkpoint(&self) -> ScanFlow {
+        if (self.expired)() {
+            ControlFlow::Break(ScanReason::Deadline)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn offer(&mut self, hit: Hit<'tree>, candidate: &str) {
+        if !names_target(candidate, self.query) {
+            return;
+        }
+        let key = (hit.line, hit.byte, hit.form);
+        let duplicate = self
+            .pending
+            .range((hit.line, 0, "")..)
+            .take_while(|entry| entry.0.0 == hit.line)
+            .find_map(|(&key, current)| (current.form == hit.form).then_some(key));
+        if let Some(existing) = duplicate {
+            if key < existing {
+                self.pending.remove(&existing);
+                self.pending.insert(key, hit);
+            }
+            return;
+        }
+        let remaining = self.limit - self.sites.len();
+        if self.pending.len() == remaining {
+            self.overflow = true;
+            if !self
+                .pending
+                .last_key_value()
+                .is_some_and(|(last, _)| key < *last)
+            {
+                return;
+            }
+            self.pending.pop_last();
+        }
+        self.pending.insert(key, hit);
+    }
+
+    /// A nested helper can stop offering candidates once it is past every
+    /// retained row. The outer traversal still confirms the source-order
+    /// boundary before declaring the project scan truncated.
+    fn past_pending_window(&self, line: usize) -> bool {
+        self.overflow
+            && self
+                .pending
+                .last_key_value()
+                .is_none_or(|(&(last, _, _), _)| line > last)
+    }
+
+    fn complete_before(&mut self, line: usize) -> ScanFlow {
+        while let Some((&(row, _, _), _)) = self.pending.first_key_value() {
+            if row >= line {
+                break;
+            }
+            self.checkpoint()?;
+            // Every language reports only finitely many distinct forms on a
+            // line. Hydrate a line's code once, and emit its forms by offset.
+            let mut row_hits = Vec::new();
+            while self
+                .pending
+                .first_key_value()
+                .is_some_and(|(&(next_row, _, _), _)| next_row == row)
+            {
+                if let Some((_, hit)) = self.pending.pop_first() {
+                    row_hits.push(hit);
+                }
+            }
+            let snippet = crate::cli::mcp::call_sites::line_at(self.text, row_hits[0].byte);
+            for hit in row_hits {
+                let enclosing = enclosing_fn(hit.node, self.text, self.language, self.expired)?;
+                self.sites.push(UsageSite {
+                    line: row,
+                    site_line: snippet.clone(),
+                    enclosing,
+                    form: hit.form,
+                });
+            }
+        }
+        if self.overflow && self.sites.len() == self.limit {
+            return ControlFlow::Break(ScanReason::SiteCap);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn construct(&mut self, node: tree_sitter::Node<'tree>) {
+        let (name, form) = match (self.language, node.kind()) {
+            ("rust" | "rs", "struct_expression") => {
+                (node.child_by_field_name("name"), "struct literal")
+            }
+            ("typescript" | "ts" | "javascript" | "js", "new_expression") => (
+                node.child_by_field_name("constructor").or_else(|| {
+                    node.children(&mut node.walk())
+                        .find(|child| child.is_named())
+                }),
+                "new",
+            ),
+            _ => return,
+        };
+        if let Some(name) = name.and_then(|node| node_text(self.text, node)) {
+            self.offer(Hit::at_node(node, form), name);
+        }
+    }
+
+    fn pattern(&mut self, node: tree_sitter::Node<'tree>, form: &'static str) -> ScanFlow {
+        if let Some(candidate) = node_text(self.text, node) {
+            self.offer(Hit::at_node(node, form), candidate);
+        }
+        // Visit payload-bearing variants individually. The type field's own
+        // position, not the outer pattern, identifies nested multiline hits.
+        match walk_nodes(node, |variant| {
+            self.checkpoint()?;
+            if self.past_pending_window(variant.start_position().row + 1) {
+                return ControlFlow::Break(ScanReason::SiteCap);
+            }
+            if matches!(variant.kind(), "tuple_struct_pattern" | "struct_pattern")
+                && let Some(path) = variant.child_by_field_name("type")
+                && let Some(candidate) = node_text(self.text, path)
+                && candidate.trim() != "_"
+            {
+                self.offer(Hit::at_node(path, form), candidate);
+            }
+            ControlFlow::Continue(true)
+        }) {
+            ControlFlow::Break(ScanReason::SiteCap) => ControlFlow::Continue(()),
+            other => other,
+        }
+    }
+
+    fn rust_match(&mut self, node: tree_sitter::Node<'tree>) -> ScanFlow {
+        match node.kind() {
+            "match_pattern" => return self.pattern(node, "match arm"),
+            "let_condition" | "let_declaration" => {
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    let form = if node.kind() == "let_condition" {
+                        "if let"
+                    } else {
+                        "let pattern"
+                    };
+                    return self.pattern(pattern, form);
+                }
+            }
+            "macro_invocation" => return self.matches_macro(node),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn matches_macro(&mut self, node: tree_sitter::Node<'tree>) -> ScanFlow {
+        let is_matches = node
+            .child_by_field_name("macro")
+            .and_then(|macro_node| node_text(self.text, macro_node))
+            .is_some_and(|name| name.trim_end_matches('!') == "matches");
+        if !is_matches {
+            return ControlFlow::Continue(());
+        }
+        let Some(tree) = node
+            .children(&mut node.walk())
+            .find(|child| child.kind() == "token_tree")
+        else {
+            return ControlFlow::Continue(());
+        };
+
+        // Walk tokens directly: do not flatten and sort the token tree or
+        // allocate a list of candidate paths before filtering.
+        let mut start = None;
+        let mut path = String::new();
+        let mut segments = 0;
+        let mut after_sep = false;
+        let flush =
+            |scan: &mut Self, start: &mut Option<_>, path: &mut String, segments: &mut usize| {
+                if let Some(node) = start.take()
+                    && *segments >= 2
+                {
+                    scan.offer(Hit::at_node(node, "matches!"), path);
+                }
+                path.clear();
+                *segments = 0;
+            };
+        let walked = walk_nodes(tree, |token| {
+            self.checkpoint()?;
+            let earliest = start.unwrap_or(token).start_position().row + 1;
+            if self.past_pending_window(earliest) {
+                return ControlFlow::Break(ScanReason::SiteCap);
+            }
+            if token_tree_noise(token.kind()) {
+                return ControlFlow::Continue(false);
+            }
+            if token.child_count() != 0 {
+                return ControlFlow::Continue(true);
+            }
+            let token_text = node_text(self.text, token).unwrap_or("");
+            if matches!(token.kind(), "identifier" | "type_identifier") {
+                if !after_sep && segments != 0 {
+                    flush(self, &mut start, &mut path, &mut segments);
+                }
+                if start.is_none() {
+                    start = Some(token);
+                } else {
+                    path.push_str("::");
+                }
+                path.push_str(token_text);
+                segments += 1;
+                after_sep = false;
+            } else if token_text == "::" && segments != 0 {
+                after_sep = true;
+            } else {
+                flush(self, &mut start, &mut path, &mut segments);
+                after_sep = false;
+            }
+            ControlFlow::Continue(false)
+        });
+        match walked {
+            ControlFlow::Break(ScanReason::SiteCap) => return ControlFlow::Continue(()),
+            other => other?,
+        }
+        flush(self, &mut start, &mut path, &mut segments);
+        ControlFlow::Continue(())
+    }
+
+    fn other_match(&mut self, node: tree_sitter::Node<'tree>) {
+        match self.language {
+            "python" | "py"
+                if matches!(
+                    node.kind(),
+                    "pattern"
+                        | "pattern_list"
+                        | "as_pattern"
+                        | "union_pattern"
+                        | "case_pattern"
+                        | "class_pattern"
+                        | "dict_pattern"
+                        | "list_pattern"
+                        | "tuple_pattern"
+                ) =>
+            {
+                if let Some(candidate) = node_text(self.text, node) {
+                    self.offer(Hit::at_node(node, "match case"), candidate);
+                }
+            }
+            "typescript" | "ts" | "javascript" | "js" if node.kind() == "switch_case" => {
+                let Some(candidate) = node_text(self.text, node) else {
+                    return;
+                };
+                let Some(case) = candidate.find("case") else {
+                    return;
+                };
+                let after = &candidate[case + "case".len()..];
+                let expr = after.trim_start();
+                let prefix = &candidate[..candidate.len() - expr.len()];
+                let hit = Hit {
+                    byte: node.start_byte() + prefix.len(),
+                    line: node.start_position().row
+                        + 1
+                        + prefix.bytes().filter(|b| *b == b'\n').count(),
+                    ..Hit::at_node(node, "switch case")
+                };
+                self.offer(hit, expr.split(':').next().unwrap_or("").trim());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_sites_bounded(
     root: tree_sitter::Node<'_>,
     text: &str,
     language: &str,
     query: &UsageQuery,
-) -> Vec<(usize, &'static str)> {
-    let mut sites = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match language {
-            "rust" | "rs" => {
-                if node.kind() == "struct_expression"
-                    && let Some(name_node) = node.child_by_field_name("name")
-                    && let Ok(name) = name_node.utf8_text(text.as_bytes())
-                    && names_target(name, query)
-                {
-                    sites.push((node.start_byte(), "struct literal"));
-                }
-            }
-            "typescript" | "ts" | "javascript" | "js" if node.kind() == "new_expression" => {
-                // The constructor is the constructor's first named child;
-                // TS grammars disagree on the field name, so take the
-                // type node directly.
-                let ctor = node.child_by_field_name("constructor").or_else(|| {
-                    node.children(&mut node.walk())
-                        .find(|child| child.is_named())
-                });
-                if let Some(ctor) = ctor
-                    && let Ok(name) = ctor.utf8_text(text.as_bytes())
-                    && names_target(name, query)
-                {
-                    sites.push((node.start_byte(), "new"));
-                }
-            }
-            // Python has no typed struct-literal construction; dict literals
-            // are untyped and reporting them would be a guess.
-            _ => {}
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    sites
-}
-
-/// One candidate pattern: its byte offset, its exact pattern text, and the
-/// syntax form to label it with.
-struct PatternHit {
-    byte: usize,
-    pattern_text: String,
-    form: &'static str,
-}
-
-/// The VARIANT PATHS inside a pattern, without payloads.
-///
-/// `Shade::Dark(x)` and `Shade::Dark { value }` are `tuple_struct_pattern` and
-/// `struct_pattern` nodes whose `type` field is the path. Their raw text ends
-/// in `Dark(x)` / `Dark { value }`, so a `names_target` comparison that splits
-/// on `::`, `.` and `|` sees a terminal segment of `Dark(x)` — never `Dark` —
-/// and a qualified query `Shade::Dark` silently misses every data-carrying
-/// variant while still finding the unit ones.
-///
-/// A match arm nests the payload node inside `match_pattern` (and or-patterns
-/// nest them inside `or_pattern`), so this walks the pattern's WHOLE subtree:
-/// every data-carrying variant anywhere in the pattern contributes its path,
-/// which the caller records ALONGSIDE the full pattern text.
-///
-/// Each path carries its OWN byte offset. A multiline pattern
-/// `Outer::Wrap(` / `Shade::Dark(x),` / `)` used to report the `Outer::Wrap`
-/// line for a `Shade::Dark` query, because the caller stamped every derived
-/// path with the outer pattern's `node.start_byte()`. Same-line nested
-/// patterns were right by accident; multiline ones were wrong.
-fn pattern_variant_paths(node: tree_sitter::Node<'_>, text: &str) -> Vec<(String, usize)> {
-    let mut paths = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if matches!(current.kind(), "tuple_struct_pattern" | "struct_pattern")
-            && let Some(path_node) = current.child_by_field_name("type")
-            && let Ok(raw) = path_node.utf8_text(text.as_bytes())
-        {
-            let raw = raw.trim();
-            // A path of `_` (or an empty one) carries no variant identity.
-            if !raw.is_empty() && raw != "_" {
-                paths.push((raw.to_string(), path_node.start_byte()));
-            }
-        }
-        let mut cursor = current.walk();
-        for child in current.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    paths
-}
-
-/// Collect match-pattern candidates in one parsed file.
-/// One pattern node's own text as a hit.
-fn node_hit(node: tree_sitter::Node<'_>, text: &str, form: &'static str) -> Option<PatternHit> {
-    let pattern_text = node.utf8_text(text.as_bytes()).ok()?;
-    Some(PatternHit {
-        byte: node.start_byte(),
-        pattern_text: pattern_text.to_string(),
-        form,
-    })
-}
-
-/// Push the pattern node's own text, plus the payload-free variant paths of
-/// every data-carrying variant it contains.
-fn push_pattern(
-    hits: &mut Vec<PatternHit>,
-    node: tree_sitter::Node<'_>,
-    text: &str,
-    form: &'static str,
-) {
-    if let Some(hit) = node_hit(node, text, form) {
-        hits.push(hit);
-    }
-    for (path, path_byte) in pattern_variant_paths(node, text) {
-        hits.push(PatternHit {
-            // The derived path's OWN offset: a multiline nested variant
-            // (`Outer::Wrap(\n    Shade::Dark(x),\n)`) must report the line
-            // the variant is written on, not the line the outer pattern
-            // starts on. Stamping `node.start_byte()` here was the bug —
-            // same-line patterns were right by accident.
-            byte: path_byte,
-            pattern_text: path,
-            form,
-        });
-    }
-}
-
-/// Rust pattern positions: match arms, `if let`, `let`, and `matches!`.
-fn collect_rust_pattern(hits: &mut Vec<PatternHit>, node: tree_sitter::Node<'_>, text: &str) {
-    match node.kind() {
-        "match_pattern" => push_pattern(hits, node, text, "match arm"),
-        // `if let PAT = expr` parses as a `let_condition` inside the
-        // if_expression's condition field; its `pattern` field is the
-        // pattern alone.
-        "let_condition" => {
-            if let Some(pattern) = node.child_by_field_name("pattern") {
-                push_pattern(hits, pattern, text, "if let");
-            }
-        }
-        "let_declaration" => {
-            if let Some(pattern) = node.child_by_field_name("pattern") {
-                push_pattern(hits, pattern, text, "let pattern");
-            }
-        }
-        "macro_invocation" => collect_matches_macro(hits, node, text),
-        _ => {}
-    }
-}
-
-/// Variant paths inside a `matches!(value, PATTERN)` token tree.
-///
-/// Token-tree contents are flat tokens: `Shade::Light` arrives as ident, `::`,
-/// ident. Maximal `ident (:: ident)*` sequences are reassembled so whole-enum
-/// queries can qualify them and a bare variant token cannot.
-fn collect_matches_macro(hits: &mut Vec<PatternHit>, node: tree_sitter::Node<'_>, text: &str) {
-    let is_matches = node
-        .child_by_field_name("macro")
-        .and_then(|macro_node| macro_node.utf8_text(text.as_bytes()).ok())
-        .is_some_and(|name| name.trim_end_matches('!') == "matches");
-    if !is_matches {
-        return;
-    }
-    let Some(token_tree) = node
-        .children(&mut node.walk())
-        .find(|child| child.kind() == "token_tree")
-    else {
-        return;
+    limit: usize,
+    expired: &impl Fn() -> bool,
+) -> (Vec<UsageSite>, Option<ScanReason>) {
+    let mut scan = FileScan {
+        text,
+        language,
+        query,
+        expired,
+        limit,
+        pending: BTreeMap::new(),
+        sites: Vec::new(),
+        overflow: false,
     };
-    let mut flat: Vec<tree_sitter::Node<'_>> = Vec::new();
-    let mut walk = vec![token_tree];
-    while let Some(token) = walk.pop() {
-        if token_tree_noise(token.kind()) {
-            continue;
+    let result = walk_nodes(root, |node| {
+        scan.checkpoint()?;
+        scan.complete_before(node.start_position().row + 1)?;
+        match query.kind {
+            UsageKind::Construct => scan.construct(node),
+            UsageKind::Match if matches!(language, "rust" | "rs") => scan.rust_match(node)?,
+            UsageKind::Match => scan.other_match(node),
         }
-        let mut cursor = token.walk();
-        let children: Vec<_> = token.children(&mut cursor).collect();
-        if children.is_empty() {
-            flat.push(token);
-        }
-        for child in children.into_iter().rev() {
-            walk.push(child);
-        }
-    }
-    flat.sort_by_key(|token| token.start_byte());
-
-    let mut path: Vec<String> = Vec::new();
-    let mut path_start: Option<usize> = None;
-    let mut after_sep = false;
-    let flush = |path: &mut Vec<String>, start: &mut Option<usize>, hits: &mut Vec<PatternHit>| {
-        if path.len() >= 2
-            && let Some(start) = *start
-        {
-            hits.push(PatternHit {
-                byte: start,
-                pattern_text: path.join("::"),
-                form: "matches!",
-            });
-        }
-        path.clear();
-        *start = None;
+        ControlFlow::Continue(true)
+    });
+    let result = match result {
+        ControlFlow::Continue(()) => scan.complete_before(usize::MAX),
+        stopped => stopped,
     };
-    for token in flat {
-        let kind = token.kind();
-        let is_ident = kind == "identifier" || kind == "type_identifier";
-        let is_sep = token.utf8_text(text.as_bytes()) == Ok("::");
-        if is_ident {
-            if !after_sep && !path.is_empty() {
-                // Two identifiers without a separator: the previous path
-                // ended (`x y` starts a fresh path at `y`; `s,` already
-                // flushed at the comma).
-                flush(&mut path, &mut path_start, hits);
-            }
-            if path.is_empty() {
-                path_start = Some(token.start_byte());
-            }
-            if let Ok(token_text) = token.utf8_text(text.as_bytes()) {
-                path.push(token_text.to_string());
-            }
-            after_sep = false;
-        } else if is_sep && !path.is_empty() {
-            // Keep the path open across the separator.
-            after_sep = true;
-        } else {
-            flush(&mut path, &mut path_start, hits);
-            after_sep = false;
-        }
-    }
-    flush(&mut path, &mut path_start, hits);
+    (scan.sites, result.break_value())
 }
 
-/// Python pattern positions.
-///
-/// The pattern kinds are unnamed and carry no field pointing at themselves;
-/// their kind names only exist inside a `match_statement`, so keying on the
-/// kind is exact.
-fn collect_python_pattern(hits: &mut Vec<PatternHit>, node: tree_sitter::Node<'_>, text: &str) {
-    const PY_PATTERN_KINDS: [&str; 9] = [
-        "pattern",
-        "pattern_list",
-        "as_pattern",
-        "union_pattern",
-        "case_pattern",
-        "class_pattern",
-        "dict_pattern",
-        "list_pattern",
-        "tuple_pattern",
-    ];
-    if PY_PATTERN_KINDS.contains(&node.kind())
-        && let Some(hit) = node_hit(node, text, "match case")
-    {
-        hits.push(hit);
-    }
-}
-
-/// A `case EXPR:` clause, pointing at the expression rather than the clause.
-fn collect_switch_case(hits: &mut Vec<PatternHit>, node: tree_sitter::Node<'_>, text: &str) {
-    if node.kind() != "switch_case" {
-        return;
-    }
-    let Ok(clause) = node.utf8_text(text.as_bytes()) else {
-        return;
-    };
-    let Some(case_idx) = clause.find("case") else {
-        return;
-    };
-    let after = &clause[case_idx + "case".len()..];
-    let expr = after.trim_start();
-    let expr_text = expr.split(':').next().unwrap_or("").trim().to_string();
-    if !expr_text.is_empty() {
-        hits.push(PatternHit {
-            // Point at the case expression, not the clause.
-            byte: node.start_byte() + (clause.len() - expr.len()),
-            pattern_text: expr_text,
-            form: "switch case",
-        });
-    }
-}
-
-fn collect_match_candidates(
-    root: tree_sitter::Node<'_>,
-    text: &str,
-    language: &str,
-) -> Vec<PatternHit> {
-    let mut hits = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match language {
-            "rust" | "rs" => collect_rust_pattern(&mut hits, node, text),
-            "python" | "py" => collect_python_pattern(&mut hits, node, text),
-            "typescript" | "ts" | "javascript" | "js" => collect_switch_case(&mut hits, node, text),
-            _ => {}
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    hits
-}
-
-/// Every matching usage site in one file, in source order.
-pub(crate) fn collect_sites(
+#[cfg(test)]
+fn collect_sites(
     root: tree_sitter::Node<'_>,
     text: &str,
     language: &str,
     query: &UsageQuery,
 ) -> Vec<UsageSite> {
-    let fn_table = enclosing_fns(root, text, language);
-    let raw: Vec<(usize, &'static str)> = match query.kind {
-        UsageKind::Construct => collect_construct(root, text, language, query),
-        UsageKind::Match => collect_match_candidates(root, text, language)
-            .into_iter()
-            .filter(|hit| names_target(&hit.pattern_text, query))
-            .map(|hit| (hit.byte, hit.form))
-            .collect(),
-    };
-    let mut sites: Vec<UsageSite> = raw
-        .into_iter()
-        .map(|(byte, form)| UsageSite {
-            line: crate::cli::mcp::call_sites::byte_to_line(text, byte),
-            site_line: crate::cli::mcp::call_sites::line_at(text, byte),
-            enclosing: enclosing_fn_at(&fn_table, byte),
-            form,
-        })
-        .collect();
-    sites.sort_by_key(|site| site.line);
-    sites.dedup_by(|a, b| a.line == b.line && a.form == b.form);
-    sites
+    collect_sites_bounded(root, text, language, query, usize::MAX, &|| false).0
 }
 
 /// Directories whose sources are vendored or generated, never first-party
@@ -583,16 +598,90 @@ fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-/// Scan every parseable first-party source under the project for `query`'s
-/// usage sites. Files are parsed once through the shared cache; results are
-/// in deterministic (path, line) order. The third element is `true` when the
-/// site cap hid further hits, so callers can disclose truncation honestly.
+/// Limit both file allocation and a single parser/AST operation. Tree-sitter
+/// also checks the cooperative request deadline while parsing. Filesystem reads
+/// themselves cannot be preempted and are never represented as a hard timeout.
+const MAX_USAGE_FILE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScanReason {
+    Deadline,
+    FileCap,
+    SiteCap,
+    FileTooLarge,
+    WalkError,
+    ReadError,
+    ParseError,
+}
+
+fn read_usage_file(path: &std::path::Path) -> Result<String, ScanReason> {
+    let file = std::fs::File::open(path).map_err(|_| ScanReason::ReadError)?;
+    let metadata = file.metadata().map_err(|_| ScanReason::ReadError)?;
+    if !metadata.is_file() {
+        return Err(ScanReason::ReadError);
+    }
+    if metadata.len() > MAX_USAGE_FILE_BYTES {
+        return Err(ScanReason::FileTooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_USAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ScanReason::ReadError)?;
+    if bytes.len() as u64 > MAX_USAGE_FILE_BYTES {
+        return Err(ScanReason::FileTooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| ScanReason::ReadError)
+}
+
+fn parse_usage_file(
+    path: &std::path::Path,
+    text: &str,
+    time_exhausted: &impl Fn() -> bool,
+) -> Result<tree_sitter::Tree, ScanReason> {
+    if time_exhausted() {
+        return Err(ScanReason::Deadline);
+    }
+    let grammar = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(crate::parse::grammar::LanguageId::from_extension)
+        .and_then(|id| id.from_cache().ok())
+        .ok_or(ScanReason::ParseError)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&grammar)
+        .map_err(|_| ScanReason::ParseError)?;
+    let mut cancelled = false;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if time_exhausted() {
+            cancelled = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |offset, _| text.as_bytes().get(offset..).unwrap_or_default(),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+    );
+    if cancelled || time_exhausted() {
+        return Err(ScanReason::Deadline);
+    }
+    tree.ok_or(ScanReason::ParseError)
+}
+
+/// Scan parseable first-party source in deterministic (path, line) order.
+/// The set records what prevented a complete scan, separately from response
+/// truncation when the caller runs out of space to render the retained hits.
 pub(crate) fn sites_in_project(
     project_root: &std::path::Path,
     query: &UsageQuery,
     time_exhausted: impl Fn() -> bool,
-) -> (Vec<ProjectSite>, usize, bool) {
+) -> (Vec<ProjectSite>, usize, BTreeSet<ScanReason>) {
     let files = walkdir::WalkDir::new(project_root)
+        .follow_links(false)
         .min_depth(1)
         .sort_by_file_name()
         .into_iter()
@@ -604,13 +693,14 @@ pub(crate) fn sites_in_project(
     let mut sites = Vec::new();
     let mut candidates = 0;
     let mut scanned = 0;
-    let mut incomplete = false;
+    let mut reasons = BTreeSet::new();
     for entry in files {
         if time_exhausted() {
-            return (sites, scanned, true);
+            reasons.insert(ScanReason::Deadline);
+            break;
         }
         let Ok(entry) = entry else {
-            incomplete = true;
+            reasons.insert(ScanReason::WalkError);
             continue;
         };
         if !entry.file_type().is_file() {
@@ -621,16 +711,22 @@ pub(crate) fn sites_in_project(
             continue;
         };
         if candidates == MAX_USAGE_FILES {
-            return (sites, scanned, true);
+            reasons.insert(ScanReason::FileCap);
+            break;
         }
         candidates += 1;
-        let Some(source) = crate::cli::mcp::call_sites::load_file_source(path, language) else {
-            incomplete = true;
-            continue;
-        };
-        let Some(tree) = source.tree.as_ref() else {
-            incomplete = true;
-            continue;
+        let source = read_usage_file(path).and_then(|text| {
+            parse_usage_file(path, &text, &time_exhausted).map(|tree| (text, tree))
+        });
+        let (text, tree) = match source {
+            Ok(source) => source,
+            Err(reason) => {
+                reasons.insert(reason);
+                if reason == ScanReason::Deadline {
+                    break;
+                }
+                continue;
+            }
         };
         scanned += 1;
         let rel = path
@@ -638,18 +734,25 @@ pub(crate) fn sites_in_project(
             .unwrap_or(path)
             .display()
             .to_string();
-        for site in collect_sites(tree.root_node(), &source.text, language, query) {
-            if sites.len() >= MAX_USAGE_SITES {
-                return (sites, scanned, true);
-            }
-            sites.push(ProjectSite {
-                file: rel.clone(),
-                language,
-                site,
-            });
+        let (found, stopped) = collect_sites_bounded(
+            tree.root_node(),
+            &text,
+            language,
+            query,
+            MAX_USAGE_SITES - sites.len(),
+            &time_exhausted,
+        );
+        sites.extend(found.into_iter().map(|site| ProjectSite {
+            file: rel.clone(),
+            language,
+            site,
+        }));
+        if let Some(reason) = stopped {
+            reasons.insert(reason);
+            break;
         }
     }
-    (sites, scanned, incomplete)
+    (sites, scanned, reasons)
 }
 
 #[cfg(test)]
@@ -675,17 +778,153 @@ mod tests {
         for name in ["b.rs", "a.rs"] {
             std::fs::write(dir.path().join(name), "fn make() -> Foo { Foo { x: 1 } }").unwrap();
         }
-        let steps = std::cell::Cell::new(0);
-        let query = UsageQuery::from_symbol(UsageKind::Construct, "Foo");
-        let (sites, scanned, partial) = sites_in_project(dir.path(), &query, || {
-            let stop = steps.get() > 0;
-            steps.set(steps.get() + 1);
-            stop
+        let (hits, scanned, reasons) =
+            sites_in_project(dir.path(), &query(UsageKind::Construct, "Foo"), || false);
+        assert!(reasons.is_empty());
+        assert_eq!(scanned, 2);
+        assert_eq!(
+            hits.iter().map(|hit| hit.file.as_str()).collect::<Vec<_>>(),
+            ["a.rs", "b.rs"]
+        );
+        let (hits, scanned, reasons) =
+            sites_in_project(dir.path(), &query(UsageKind::Construct, "Foo"), || true);
+        assert_eq!(reasons, BTreeSet::from([ScanReason::Deadline]));
+        assert_eq!(scanned, 0);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn usage_traversal_stops_inside_a_file_and_keeps_the_completed_prefix() {
+        let src = (0..250)
+            .map(|n| format!("fn make_{n}() -> Foo {{ Foo {{ x: {n} }} }}\n"))
+            .collect::<String>();
+        let tree = parse(&src, "rs");
+        let q = query(UsageKind::Construct, "Foo");
+        let checks = std::cell::Cell::new(0);
+        let (hits, reason) =
+            collect_sites_bounded(tree.root_node(), &src, "rust", &q, 500, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 100
+            });
+        assert_eq!(reason, Some(ScanReason::Deadline));
+        assert!(!hits.is_empty() && hits.len() < 250);
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            (1..=hits.len()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn usage_site_limit_is_applied_before_hydration_in_source_order() {
+        let src = (0..250)
+            .map(|n| format!("fn make_{n}() -> Foo {{ Foo {{ x: {n} }} }}\n"))
+            .collect::<String>();
+        let tree = parse(&src, "rs");
+        let checks = std::cell::Cell::new(0);
+        let (hits, reason) = collect_sites_bounded(
+            tree.root_node(),
+            &src,
+            "rust",
+            &query(UsageKind::Construct, "Foo"),
+            3,
+            &|| {
+                checks.set(checks.get() + 1);
+                false
+            },
+        );
+        assert_eq!(reason, Some(ScanReason::SiteCap));
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(hits.iter().all(|hit| hit.enclosing.is_some()));
+        assert!(
+            checks.get() < 150,
+            "should stop without walking the rest of the file"
+        );
+    }
+
+    #[test]
+    fn usage_match_limit_stops_inside_a_multiline_macro_and_keeps_first_rows() {
+        let src = format!(
+            "fn use_it() {{ matches!(a,\n{}); }}",
+            "Shade::Dark |\n".repeat(150) + "Shade::Dark"
+        );
+        let tree = parse(&src, "rs");
+        let checks = std::cell::Cell::new(0);
+        let (hits, reason) = collect_sites_bounded(
+            tree.root_node(),
+            &src,
+            "rust",
+            &query(UsageKind::Match, "Shade::Dark"),
+            3,
+            &|| {
+                checks.set(checks.get() + 1);
+                false
+            },
+        );
+        assert_eq!(reason, Some(ScanReason::SiteCap));
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert!(checks.get() < 100);
+    }
+
+    #[test]
+    fn usage_parser_can_stop_before_completing_a_regular_source() {
+        let source = "fn make() -> Foo { Foo { x: 1 } }\n".repeat(200);
+        let checks = std::cell::Cell::new(0);
+        let result = parse_usage_file(std::path::Path::new("src.rs"), &source, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
         });
-        assert!(partial);
+        assert!(matches!(result, Err(ScanReason::Deadline)));
+        assert_eq!(
+            checks.get(),
+            4,
+            "the parser should honor the callback, not just a precheck"
+        );
+    }
+
+    #[test]
+    fn usage_scan_discloses_an_oversized_source_and_continues() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("a.rs"),
+            vec![b' '; MAX_USAGE_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("b.rs"),
+            "fn make() -> Foo { Foo { x: 1 } }",
+        )
+        .unwrap();
+        let (sites, scanned, reasons) =
+            sites_in_project(root.path(), &query(UsageKind::Construct, "Foo"), || false);
+        assert_eq!(reasons, BTreeSet::from([ScanReason::FileTooLarge]));
         assert_eq!(scanned, 1);
         assert_eq!(sites.len(), 1);
-        assert_eq!(sites[0].file, "a.rs");
+        assert_eq!(sites[0].file, "b.rs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_scan_never_descends_through_symlink_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let another = tempfile::tempdir().unwrap();
+        let content = "fn make() -> Foo { Foo { x: 1 } }";
+        std::fs::write(root.path().join("local.rs"), content).unwrap();
+        let alias_target = another.path().join("outside.rs");
+        std::fs::write(&alias_target, content).unwrap();
+        std::os::unix::fs::symlink(&alias_target, root.path().join("alias.rs")).unwrap();
+        std::os::unix::fs::symlink(another.path(), root.path().join("outside")).unwrap();
+        let (sites, scanned, reasons) =
+            sites_in_project(root.path(), &query(UsageKind::Construct, "Foo"), || false);
+        assert!(reasons.is_empty());
+        assert_eq!(scanned, 1);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].file, "local.rs");
     }
 
     const RUST_SRC: &str = r#"//! Doc comment mentioning Foo { name: 1 } must never be a site.

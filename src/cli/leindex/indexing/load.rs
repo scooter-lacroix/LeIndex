@@ -4,7 +4,9 @@
 
 use crate::cli::index_builder;
 use crate::cli::leindex::LeIndex;
+use crate::search::search::{PersistedVectorRows, SparseTfidfRows};
 use anyhow::{Context, Result};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 /// What a search snapshot yields before the graph is known.
@@ -30,6 +32,7 @@ impl LeIndex {
         storage_override: Option<&crate::storage::schema::Storage>,
         artifact_path: std::path::PathBuf,
         prebuilt_pdg: Option<crate::graph::pdg::ProgramDependenceGraph>,
+        sparse_tfidf: Option<SparseTfidfRows>,
     ) -> Result<()> {
         crate::cli::mcp::request_meta::PROJECT_HYDRATIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -46,9 +49,9 @@ impl LeIndex {
             (Ok(pdg), None)
         } else {
             std::thread::scope(|scope| {
-                let restoring = (!pdg_only).then(|| {
+                let restoring = (!pdg_only && sparse_tfidf.is_none()).then(|| {
                     let path = artifact_path.clone();
-                    scope.spawn(move || Self::load_snapshot_engine(&path))
+                    scope.spawn(move || Self::load_snapshot_engine(&path, None))
                 });
                 let storage = storage_override.unwrap_or(&self.storage);
                 let pdg_loaded = crate::storage::pdg_store::load_pdg(storage, &self.project_id);
@@ -87,7 +90,8 @@ impl LeIndex {
             return Ok(());
         }
 
-        let prepared = prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path));
+        let prepared =
+            prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path, sparse_tfidf));
         self.hydrate_search_after_pdg_with(pdg, artifact_path, prepared)
     }
 
@@ -102,7 +106,7 @@ impl LeIndex {
             return self.load_from_storage();
         };
         let artifact_path = self.active_storage_path();
-        let prepared = Self::load_snapshot_engine(&artifact_path);
+        let prepared = Self::load_snapshot_engine(&artifact_path, None);
         self.hydrate_search_after_pdg_with(pdg, artifact_path, prepared)
     }
 
@@ -161,7 +165,10 @@ impl LeIndex {
     /// search engine built from them. Pure with respect to `self`, so it can
     /// run beside the graph load; [`Self::install_restored_engine`] validates
     /// the result against the graph afterwards.
-    fn load_snapshot_engine(artifact_path: &std::path::Path) -> PreparedEngine {
+    fn load_snapshot_engine(
+        artifact_path: &std::path::Path,
+        sparse_tfidf: Option<SparseTfidfRows>,
+    ) -> PreparedEngine {
         let persisted_embedder =
             index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
                 .ok()
@@ -169,8 +176,12 @@ impl LeIndex {
         // Bind the snapshot so the restore below reads one consistent config
         // even if a reload lands mid-operation.
         let config = crate::config::LeIndexConfig::load_cached();
-        let restored =
-            Self::restore_engine_from_snapshot(artifact_path, persisted_embedder.as_ref(), &config);
+        let restored = Self::restore_engine_from_snapshot(
+            artifact_path,
+            persisted_embedder.as_ref(),
+            &config,
+            sparse_tfidf,
+        );
         PreparedEngine {
             persisted_embedder,
             restored,
@@ -181,9 +192,15 @@ impl LeIndex {
         artifact_path: &std::path::Path,
         persisted_embedder: Option<&index_builder::TfIdfEmbedder>,
         config: &crate::config::LeIndexConfig,
+        sparse_tfidf: Option<SparseTfidfRows>,
     ) -> Option<RestoredEngine> {
         let snapshot = index_builder::try_load_search_snapshot_from_storage(artifact_path)?;
-        let tfidf_mmap = index_builder::try_load_mmap_embeddings_from_storage(artifact_path)?;
+        let tfidf_rows: Arc<dyn PersistedVectorRows> = match sparse_tfidf {
+            Some(rows) => Arc::new(rows),
+            None => Arc::new(index_builder::try_load_mmap_embeddings_from_storage(
+                artifact_path,
+            )?),
+        };
         persisted_embedder?;
 
         #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
@@ -265,7 +282,7 @@ impl LeIndex {
             .or(configured_neural_dim);
         match engine.restore_from_search_snapshot(
             snapshot,
-            std::sync::Arc::new(tfidf_mmap),
+            tfidf_rows,
             neural_mmap,
             neural_tier_mmaps,
             fragment_mmap,
@@ -1008,6 +1025,7 @@ mod tests {
             &project.path().join(".leindex"),
             Some(&tfidf),
             &config,
+            None,
         )
         .expect("persisted 1024-dim generation must hydrate, not loop on a TF-IDF rebuild");
         let neural = restored.engine.collect_neural_embeddings();
@@ -1524,6 +1542,7 @@ mod tests {
             &project.path().join(".leindex"),
             Some(&tfidf),
             &config,
+            None,
         )
         .expect("preset dimension must hydrate without falling back to local 1024");
         assert_eq!(restored.indexed_count, 1);

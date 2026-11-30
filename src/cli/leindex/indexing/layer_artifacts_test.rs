@@ -62,3 +62,88 @@ fn test_invalid_sparse_entry_cannot_publish_matrix() {
         assert!(!path.exists(), "unexpected publish for {entries:?}");
     }
 }
+
+#[test]
+fn test_native_tfidf_scores_and_ties_match_dense_mmap() {
+    use crate::search::search::PersistedVectorRows;
+    use crate::storage::cas::CasStore;
+    use crate::storage::generation::{
+        GenerationWriter, lease::GenerationLease, manifest::ALL_LAYER_KINDS,
+        read_generation_manifest,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let cas_dir = storage.join("cas");
+    let cas = Arc::new(Mutex::new(CasStore::open(&cas_dir).unwrap()));
+    let mut writer = GenerationWriter::new(&storage, Arc::clone(&cas));
+    let payload = encode_tfidf_payload(
+        4,
+        DEFAULT_EMBEDDING_DIMENSION as u32,
+        &[
+            (0, 1, -0.25),
+            (0, 767, 0.5),
+            (2, 0, 0.75),
+            (3, 1, -0.25),
+            (3, 767, 0.5),
+        ],
+    );
+    for layer in ALL_LAYER_KINDS {
+        // Other layers are not opened by this vector-scoring unit test.
+        let bytes = if layer == LayerKind::Tfidf {
+            &payload[..]
+        } else {
+            b"unused"
+        };
+        writer.stage(layer, bytes).unwrap();
+    }
+    writer.publish(1).unwrap();
+    let manifest = read_generation_manifest(&storage, 1).unwrap();
+    let hash = manifest.layers[&LayerKind::Tfidf];
+    let tfidf_path = cas.lock().unwrap().blob_path(&hash);
+    let lease = Arc::new(GenerationLease::acquire(cas, &manifest).unwrap());
+    let graph_ids = ["first", "zero", "last", "tie"].map(str::to_owned);
+    let order = ["tie", "last", "zero", "first"];
+    let dense_path = dir.path().join("dense.bin");
+    write_sparse_tfidf_matrix(
+        &TfidfReader::open(&tfidf_path).unwrap(),
+        order.into_iter(),
+        &graph_ids,
+        &dense_path,
+    )
+    .unwrap();
+    let dense = MmapEmbeddingIndex::open(&dense_path).unwrap();
+    let native = SparseTfidfRows::new(
+        TfidfReader::open(&tfidf_path).unwrap(),
+        lease,
+        &graph_ids,
+        order.into_iter(),
+    )
+    .unwrap();
+
+    let score_bits = |rows: Vec<(String, f32)>| {
+        rows.into_iter()
+            .map(|(id, score)| (id, score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let empty = [0.0; DEFAULT_EMBEDDING_DIMENSION];
+    assert!(native.search(&empty, 10).is_empty());
+    let mut query = empty;
+    query[0] = 0.1;
+    query[1] = -2.0;
+    query[767] = 1.25;
+    for top_k in [1, 2, 10] {
+        assert_eq!(
+            score_bits(native.search(&query, top_k)),
+            score_bits(dense.search(&query, top_k))
+        );
+    }
+    for id in order {
+        let i = native.find_node_row(id).unwrap();
+        assert_eq!(native.embedding(i), dense.get_embedding(id));
+    }
+    assert_eq!(CasStore::open(&cas_dir).unwrap().refcount(&hash), 1);
+    drop(native);
+    assert_eq!(CasStore::open(&cas_dir).unwrap().refcount(&hash), 0);
+}

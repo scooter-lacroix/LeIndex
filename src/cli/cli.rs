@@ -20,6 +20,7 @@ use anyhow::Result as AnyhowResult;
 use clap::{Parser, error::ErrorKind};
 use phase_commands::{PhaseCommandArgs, cmd_phase_impl};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -82,25 +83,7 @@ pub use cli_commands::{Commands, DaemonAction, ServiceAction, ToolCommands};
 impl Cli {
     /// Run the CLI
     pub async fn run(self) -> AnyhowResult<()> {
-        // Initialize logging
-        init_logging_impl(self.verbose);
-
-        // Codex P2 (cleanup.rs:554): `startup_gc` had no production caller;
-        // run it early so stale temp-fallback storage is GC'd on every CLI
-        // run. Safe because `is_locked` probes the cross-process write lock.
-        crate::cli::cleanup::startup_gc();
-
-        // Set up optional memory report tracker.
-        // The tracker observes RSS during execution and writes a compact JSON
-        // summary on drop (graceful shutdown). Also enabled via
-        // LEINDEX_MEMORY_REPORT env var; CLI flag takes precedence.
-        if let Some(path) =
-            crate::cli::memory_report::resolve_report_path(self.memory_report.as_deref())
-        {
-            crate::cli::memory_report::init_tracker(
-                crate::cli::memory_report::MemoryReportTracker::new(path),
-            );
-        }
+        prepare_run(self.verbose, self.memory_report.as_deref());
 
         // Get global project path
         let global_project = self.project_path;
@@ -134,7 +117,7 @@ impl Cli {
                 query,
                 top_k,
                 rerank,
-            } => cmd_search_impl(query, top_k, rerank, global_project).await,
+            } => cmd_search_impl(query, top_k, rerank, global_project),
             Commands::Analyze {
                 query,
                 token_budget,
@@ -257,16 +240,40 @@ impl Cli {
             Commands::Tui { path } => crate::cli::tui::run(path.or(global_project)).await,
         };
 
-        // Write the memory report (if tracking was enabled) before returning.
-        // Rust does not run Drop for statics, so this must be explicit.
-        crate::cli::memory_report::shutdown();
-
-        // Codex P2 (cleanup.rs:554): flush registered temp-fallback storage on
-        // clean exit (lock-aware via `is_locked`).
-        crate::cli::cleanup::flush_registered_temp_cleanups();
+        finish_run();
 
         result
     }
+}
+
+fn prepare_run(verbose: bool, memory_report: Option<&std::path::Path>) {
+    // Initialize logging
+    init_logging_impl(verbose);
+
+    // Codex P2 (cleanup.rs:554): `startup_gc` had no production caller;
+    // run it early so stale temp-fallback storage is GC'd on every CLI
+    // run. Safe because `is_locked` probes the cross-process write lock.
+    crate::cli::cleanup::startup_gc();
+
+    // Set up optional memory report tracker.
+    // The tracker observes RSS during execution and writes a compact JSON
+    // summary on drop (graceful shutdown). Also enabled via
+    // LEINDEX_MEMORY_REPORT env var; CLI flag takes precedence.
+    if let Some(path) = crate::cli::memory_report::resolve_report_path(memory_report) {
+        crate::cli::memory_report::init_tracker(
+            crate::cli::memory_report::MemoryReportTracker::new(path),
+        );
+    }
+}
+
+fn finish_run() {
+    // Write the memory report (if tracking was enabled) before returning.
+    // Rust does not run Drop for statics, so this must be explicit.
+    crate::cli::memory_report::shutdown();
+
+    // Codex P2 (cleanup.rs:554): flush registered temp-fallback storage on
+    // clean exit (lock-aware via `is_locked`).
+    crate::cli::cleanup::flush_registered_temp_cleanups();
 }
 
 #[cfg(unix)]
@@ -646,7 +653,7 @@ async fn cmd_index_impl(
 }
 
 /// Search command implementation
-async fn cmd_search_impl(
+fn cmd_search_impl(
     query: String,
     top_k: usize,
     rerank: Option<String>,
@@ -1555,10 +1562,52 @@ fn check_neutral_conflicts(
     Ok(())
 }
 
-/// Main entry point for the CLI
-pub async fn main() -> AnyhowResult<()> {
-    match Cli::try_parse() {
-        Ok(cli) => cli.run().await,
+/// The argument-free and canonical stdio forms need no dynamic command grammar.
+///
+/// Most MCP clients launch one process per session. Building the full clap
+/// tree in each process faults in unrelated subcommands' parser code and help
+/// data even though the process is going to spend its life serving MCP. Keep
+/// this deliberately limited to exact invocations with no option values. All
+/// other invocations (including help, extra flags, and invalid combinations)
+/// go through clap.
+fn canonical_stdio_cli(first: Option<&OsStr>, second: Option<&OsStr>) -> Option<Cli> {
+    let stdio = |arg: &OsStr| arg == "--stdio";
+    let mcp = |arg: &OsStr| arg == "mcp";
+    let (global_stdio, command) = match (first, second) {
+        (None, None) => (false, None),
+        (Some(first), None) if stdio(first) => (true, None),
+        (Some(first), second) if mcp(first) && second.is_none_or(stdio) => (
+            false,
+            Some(Commands::Mcp {
+                stdio: second.is_some(),
+                socket: None,
+                idle_timeout_secs: None,
+            }),
+        ),
+        _ => return None,
+    };
+    Some(Cli {
+        project_path: None,
+        verbose: false,
+        stdio: global_stdio,
+        memory_report: None,
+        command,
+    })
+}
+
+fn parse_cli_or_exit() -> Cli {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let second = args.next();
+    let cli = if args.next().is_none()
+        && let Some(cli) = canonical_stdio_cli(first.as_deref(), second.as_deref())
+    {
+        Ok(cli)
+    } else {
+        Cli::try_parse()
+    };
+    match cli {
+        Ok(cli) => cli,
         Err(err) => {
             if matches!(
                 err.kind(),
@@ -1569,6 +1618,42 @@ pub async fn main() -> AnyhowResult<()> {
             err.exit()
         }
     }
+}
+
+/// Main entry point for library callers using their own async runtime.
+pub async fn main() -> AnyhowResult<()> {
+    parse_cli_or_exit().run().await
+}
+
+/// Run the process CLI, constructing the shared runtime only for commands
+/// that use it. Search itself is synchronous; optional embedding/reranking
+/// backends start their own reactor if selected. The stdio flag still overrides
+/// the parsed command exactly as in Cli::run.
+pub fn run_process_cli(make_runtime: impl FnOnce() -> tokio::runtime::Runtime) -> AnyhowResult<()> {
+    let cli = parse_cli_or_exit();
+    let Cli {
+        stdio: false,
+        command: Some(command @ Commands::Search { .. }),
+        project_path,
+        verbose,
+        memory_report,
+    } = cli
+    else {
+        return make_runtime().block_on(cli.run());
+    };
+    prepare_run(verbose, memory_report.as_deref());
+    maybe_complete_post_install_actions(&command);
+    let Commands::Search {
+        query,
+        top_k,
+        rerank,
+    } = command
+    else {
+        unreachable!("already matched a Search command");
+    };
+    let result = cmd_search_impl(query, top_k, rerank, project_path);
+    finish_run();
+    result
 }
 
 #[cfg(test)]

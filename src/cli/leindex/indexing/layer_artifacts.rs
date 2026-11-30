@@ -16,13 +16,14 @@
 //! - `Fragments` is the `LIDX-FRG1` bundle of the four fragment artifacts.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
-use crate::search::search::{DEFAULT_EMBEDDING_DIMENSION, SearchSnapshot};
+use crate::search::search::{
+    DEFAULT_EMBEDDING_DIMENSION, SearchSnapshot, SparseTfidfRows, tfidf_doc_ranges,
+};
 use crate::search::vector::{MmapError, write_mmap_embedding_rows};
 use crate::storage::generation::migrate::{FRAGMENT_BUNDLE_FILES, decode_fragment_bundle};
 use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader, TfidfReader};
@@ -34,16 +35,15 @@ const COMPLETION_MARKER: &str = "search_snapshot.bin";
 /// [`GenerationSnapshot::artifact_dir`]. Idempotent. A generation that lacks
 /// the `Search` or `Embedder` layer (docs-only or pre-layer store) writes
 /// nothing, which leaves hydration on its rebuild-from-graph path.
-pub(super) fn materialize_search_artifacts(snapshot: &GenerationSnapshot) -> Result<()> {
-    let dir = snapshot.artifact_dir();
-    if dir.join(COMPLETION_MARKER).is_file() {
-        return Ok(());
-    }
+pub(super) fn materialize_search_artifacts(
+    snapshot: &mut GenerationSnapshot,
+) -> Result<Option<SparseTfidfRows>> {
+    let dir = snapshot.artifact_dir().to_path_buf();
     let (Some(search), Some(embedder)) = (
         snapshot.layer_bytes(LayerKind::Search)?,
         snapshot.layer_bytes(LayerKind::Embedder)?,
     ) else {
-        return Ok(());
+        return Ok(None);
     };
     let parsed: SearchSnapshot =
         bincode::deserialize(&search).context("decode Search layer snapshot")?;
@@ -52,10 +52,19 @@ pub(super) fn materialize_search_artifacts(snapshot: &GenerationSnapshot) -> Res
         .context("generation has no Pdg layer to key the vector layers by")?;
     let node_ids = pdg_node_ids(pdg)?;
 
-    write_tfidf_matrix(snapshot, &parsed, &node_ids, dir)?;
-    #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
-    write_neural_matrix(snapshot, &node_ids, dir)?;
-    write_fragment_files(snapshot, dir)?;
+    let sparse_rows = if use_native_tfidf(snapshot) {
+        let (reader, lease) = snapshot
+            .take_tfidf_layer()
+            .context("generation has no Tfidf layer")?;
+        let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
+        Some(SparseTfidfRows::new(reader, lease, &node_ids, ids).map_err(anyhow::Error::msg)?)
+    } else {
+        write_tfidf_matrix(snapshot, &parsed, &node_ids, &dir)?;
+        #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
+        write_neural_matrix(snapshot, &node_ids, &dir)?;
+        write_fragment_files(snapshot, &dir)?;
+        None
+    };
     std::fs::write(dir.join("tfidf_embedder.bin"), embedder).context("write Embedder layer")?;
     std::fs::write(dir.join(COMPLETION_MARKER), search).context("write Search layer")?;
     info!(
@@ -63,7 +72,13 @@ pub(super) fn materialize_search_artifacts(snapshot: &GenerationSnapshot) -> Res
         nodes = parsed.indexed_nodes,
         "Materialized search artifacts from generation layers"
     );
-    Ok(())
+    Ok(sparse_rows)
+}
+
+fn use_native_tfidf(snapshot: &GenerationSnapshot) -> bool {
+    let manifest = snapshot.manifest();
+    !crate::storage::generation::manifest_has_neural_vectors(manifest)
+        && !manifest.layers.contains_key(&LayerKind::Fragments)
 }
 
 /// Node id strings in layer order: the vector layers address documents by the
@@ -107,7 +122,7 @@ fn write_sparse_tfidf_matrix<'a>(
         .enumerate()
         .map(|(doc, id)| (id.as_str(), doc))
         .collect();
-    let ranges = tfidf_doc_ranges(tfidf, node_ids.len())?;
+    let ranges = tfidf_doc_ranges(tfidf, node_ids.len()).map_err(anyhow::Error::msg)?;
     let mut row_ids = ids.clone();
     let matrix_dimension = if ids.len() == 0 { 0 } else { dimension };
     write_mmap_embedding_rows(path, ids, matrix_dimension, None, |_, row| {
@@ -119,39 +134,12 @@ fn write_sparse_tfidf_matrix<'a>(
         })?;
         let range = ranges[*doc].clone();
         row.fill(0.0);
-        for entry in tfidf.entries().skip(range.start).take(range.len()) {
+        for entry in tfidf.entries_in_range(range) {
             row[entry.term_id as usize] = entry.value;
         }
         Ok(())
     })
     .context("write Tfidf matrix")
-}
-
-/// Index the sorted sparse rows without copying their values. Empty documents
-/// get an empty range, including PDG nodes beyond the last sparse document.
-fn tfidf_doc_ranges(tfidf: &TfidfReader, nodes: usize) -> Result<Vec<Range<usize>>> {
-    if tfidf.num_docs() > nodes {
-        bail!("Tfidf layer references more documents than the Pdg layer");
-    }
-    let mut ranges = vec![0..0; nodes];
-    let mut previous = None;
-    for (index, entry) in tfidf.entries().enumerate() {
-        let doc = entry.doc_id as usize;
-        let term = entry.term_id as usize;
-        if doc >= tfidf.num_docs() || term >= tfidf.num_terms() {
-            bail!("Tfidf entry ({doc}, {term}) is outside the declared matrix");
-        }
-        if previous.is_some_and(|prev| prev >= (doc, term)) {
-            bail!("Tfidf entries must be strictly ordered by document and term");
-        }
-        let range = &mut ranges[doc];
-        if range.start == range.end {
-            range.start = index;
-        }
-        range.end = index + 1;
-        previous = Some((doc, term));
-    }
-    Ok(ranges)
 }
 
 /// Rebuild `neural_embeddings.bin` from the Neural layer. A layer with no

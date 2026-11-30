@@ -496,13 +496,14 @@ pub(crate) fn line_at(text: &str, byte: usize) -> String {
     let bound = floor_char_boundary(text, byte);
     let before = text[..bound].rsplit('\n').next().unwrap_or("");
     let rest = text[bound..].split('\n').next().unwrap_or("");
-    let full = format!("{before}{rest}").trim().to_string();
-    if full.chars().count() > MAX_SITE_LINE_CHARS {
-        let mut cut: String = full.chars().take(MAX_SITE_LINE_CHARS).collect();
+    let line = text[bound - before.len()..bound + rest.len()].trim();
+    let mut chars = line.char_indices();
+    if let Some((end, _)) = chars.nth(MAX_SITE_LINE_CHARS) {
+        let mut cut = line[..end].to_string();
         cut.push('…');
         cut
     } else {
-        full
+        line.to_string()
     }
 }
 

@@ -99,8 +99,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let rt = build_runtime();
-    rt.block_on(cli::main())
+    cli::run_process_cli(build_runtime)
 }
 
 #[cfg(test)]

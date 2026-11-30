@@ -55,6 +55,33 @@ fn test_stdio_flag_parsing() {
 }
 
 #[test]
+fn test_canonical_stdio_cli_matches_clap() {
+    for args in [&[][..], &["mcp"], &["--stdio"], &["mcp", "--stdio"]] {
+        let fast = canonical_stdio_cli(args.first().map(OsStr::new), args.get(1).map(OsStr::new))
+            .expect("canonical stdio");
+        let parsed = Cli::try_parse_from(["leindex"].into_iter().chain(args.iter().copied()))
+            .expect("clap accepts canonical stdio");
+        assert_eq!(format!("{fast:?}"), format!("{parsed:?}"), "{args:?}");
+    }
+}
+
+#[test]
+fn test_noncanonical_stdio_uses_full_cli() {
+    for args in [
+        ["mcp", "--help"],
+        ["mcp", "--socket"],
+        ["mcp", "--verbose"],
+        ["--stdio", "--stdio"],
+        ["mcp", "--invalid"],
+        ["search", "--stdio"],
+    ] {
+        assert!(
+            canonical_stdio_cli(Some(OsStr::new(args[0])), Some(OsStr::new(args[1]))).is_none()
+        );
+    }
+}
+
+#[test]
 fn test_search_command() {
     let cli = Cli::try_parse_from(["leindex", "search", "test query"]).unwrap();
     match cli.command {

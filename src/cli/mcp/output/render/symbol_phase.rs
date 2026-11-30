@@ -362,9 +362,32 @@ fn render_usage_sites(data: &Value, color: bool) -> String {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         if data.get("sites_scan_incomplete").and_then(Value::as_bool) == Some(true) {
-            out.push_str(&format!(
-                "    ... (scan incomplete, {total} found so far)\n"
-            ));
+            let reasons: Vec<&str> = data
+                .get("sites_scan_incomplete_reasons")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|reason| match reason.as_str()? {
+                    "deadline" => Some("deadline reached"),
+                    "file_cap" => Some("file limit reached"),
+                    "site_cap" => Some("site limit reached"),
+                    "file_too_large" => Some("source file exceeded 1 MiB"),
+                    "walk_error" => Some("could not list some paths"),
+                    "read_error" => Some("could not read some source files"),
+                    "parse_error" => Some("could not parse some source files"),
+                    _ => None,
+                })
+                .collect();
+            if reasons.is_empty() {
+                out.push_str(&format!(
+                    "    ... (scan incomplete, {total} found so far)\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    ... (scan incomplete, {total} found so far: {})\n",
+                    reasons.join("; "),
+                ));
+            }
         } else {
             out.push_str(&format!("    ... (truncated, {total} total)\n"));
         }

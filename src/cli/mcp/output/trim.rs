@@ -391,7 +391,7 @@ fn trim_symbol_lookup(data: &Value) -> Value {
 ///   impact_radius, optionally source;
 /// * the `construct` / `match` usage body (`usage_sites_body`): symbol, file,
 ///   `kind`, `sites`, `sites_total`, `sites_truncated`, `languages_covered`,
-///   `files_scanned`, `language_coverage`;
+///   `files_scanned`, `language_coverage`, and incomplete scan reasons;
 /// * the `tests` body (`tests_body`): symbol, file, `kind`, `tests`,
 ///   `tests_total`, `tests_truncated`.
 ///
@@ -429,6 +429,7 @@ fn trim_symbol_lookup_single(data: &Value) -> Value {
         "sites_total",
         "sites_truncated",
         "sites_scan_incomplete",
+        "sites_scan_incomplete_reasons",
         "languages_covered",
         "files_scanned",
         "language_coverage",

@@ -9,6 +9,49 @@ use crate::search::vector::MmapEmbeddingIndex;
 // VECTOR INDEX IMPLEMENTATION
 // ============================================================================
 
+/// Read-only base rows in a persisted vector space. The mutable delta and
+/// tombstone overlay apply identically to dense and native sparse storage.
+pub(crate) trait PersistedVectorRows: std::fmt::Debug + Send + Sync {
+    #[cfg(feature = "storage")]
+    fn len(&self) -> usize;
+    fn dimension(&self) -> u32;
+    #[cfg(feature = "storage")]
+    fn find_node_row(&self, node_id: &str) -> Option<u32>;
+    fn search(&self, query: &[f32], top_k: usize) -> Vec<(String, f32)>;
+    fn similarity(&self, row: u32, query: &[f32]) -> Option<f32>;
+    fn embedding(&self, row: u32) -> Option<Vec<f32>>;
+}
+
+impl PersistedVectorRows for MmapEmbeddingIndex {
+    #[cfg(feature = "storage")]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn dimension(&self) -> u32 {
+        self.dimension()
+    }
+
+    #[cfg(feature = "storage")]
+    fn find_node_row(&self, node_id: &str) -> Option<u32> {
+        self.find_node_row(node_id)
+    }
+
+    fn search(&self, query: &[f32], top_k: usize) -> Vec<(String, f32)> {
+        self.search(query, top_k)
+    }
+
+    fn similarity(&self, row: u32, query: &[f32]) -> Option<f32> {
+        self.embedding_slice_by_index(row)
+            .filter(|embedding| embedding.len() == query.len())
+            .map(|embedding| crate::search::vector::cosine_similarity(query, embedding))
+    }
+
+    fn embedding(&self, row: u32) -> Option<Vec<f32>> {
+        self.get_embedding_by_row(row)
+    }
+}
+
 /// Read-mostly TF-IDF vector index backed by a persisted mmap file.
 ///
 /// The base rows stay outside the Rust heap. Mutations are kept in a small
@@ -16,11 +59,11 @@ use crate::search::vector::MmapEmbeddingIndex;
 /// publication compacts a new mmap generation.
 #[derive(Debug)]
 pub struct MmapVectorIndex {
-    base: Arc<MmapEmbeddingIndex>,
+    base: Option<Arc<dyn PersistedVectorRows>>,
+    dimension: usize,
     rows: HashMap<String, u32>,
     delta: HashMap<String, Vec<f32>>,
     tombstones: HashSet<String>,
-    cleared: bool,
 }
 
 impl MmapVectorIndex {
@@ -34,6 +77,14 @@ impl MmapVectorIndex {
         base: Arc<MmapEmbeddingIndex>,
         node_ids: &[String],
     ) -> Result<Self, String> {
+        Self::from_rows(base, node_ids)
+    }
+
+    #[cfg(feature = "storage")]
+    pub(super) fn from_rows(
+        base: Arc<dyn PersistedVectorRows>,
+        node_ids: &[String],
+    ) -> Result<Self, String> {
         let mut rows = HashMap::with_capacity(node_ids.len());
         for node_id in node_ids {
             if let Some(row) = base.find_node_row(node_id) {
@@ -43,16 +94,16 @@ impl MmapVectorIndex {
             }
         }
         Ok(Self {
-            base,
+            dimension: base.dimension() as usize,
+            base: Some(base),
             rows,
             delta: HashMap::new(),
             tombstones: HashSet::new(),
-            cleared: false,
         })
     }
 
     fn len(&self) -> usize {
-        if self.cleared {
+        if self.base.is_none() {
             return self.delta.len();
         }
         self.rows
@@ -66,26 +117,25 @@ impl MmapVectorIndex {
     }
 
     fn dimension(&self) -> usize {
-        self.base.dimension() as usize
+        self.dimension
     }
 
     fn search(&self, query: &[f32], top_k: usize) -> Vec<(String, f32)> {
-        if query.len() != self.dimension() || self.cleared && self.delta.is_empty() {
+        if query.len() != self.dimension() || self.base.is_none() && self.delta.is_empty() {
             return Vec::new();
         }
-        let mut results = if self.cleared {
-            Vec::new()
+        let mut results = if let Some(base) = &self.base {
+            base.search(
+                query,
+                top_k
+                    .saturating_add(self.tombstones.len())
+                    .saturating_add(self.delta.len()),
+            )
+            .into_iter()
+            .filter(|(id, _)| self.rows.contains_key(id) && !self.tombstones.contains(id))
+            .collect::<Vec<_>>()
         } else {
-            self.base
-                .search(
-                    query,
-                    top_k
-                        .saturating_add(self.tombstones.len())
-                        .saturating_add(self.delta.len()),
-                )
-                .into_iter()
-                .filter(|(id, _)| self.rows.contains_key(id) && !self.tombstones.contains(id))
-                .collect::<Vec<_>>()
+            Vec::new()
         };
         for (node_id, vector) in &self.delta {
             if vector.len() == query.len() {
@@ -118,12 +168,15 @@ impl MmapVectorIndex {
     fn clear(&mut self) {
         self.delta.clear();
         self.tombstones.clear();
-        self.cleared = true;
+        // No future query can reach the old rows after clear. Drop their
+        // mapping (and a native reader's generation pin) immediately.
+        self.base = None;
+        self.rows.clear();
     }
 
     fn remove(&mut self, node_id: &str) -> bool {
         let removed_delta = self.delta.remove(node_id).is_some();
-        let removed_base = !self.cleared
+        let removed_base = self.base.is_some()
             && self.rows.contains_key(node_id)
             && self.tombstones.insert(node_id.into());
         removed_delta || removed_base
@@ -145,25 +198,22 @@ impl MmapVectorIndex {
             return (vector.len() == query.len())
                 .then(|| crate::search::vector::cosine_similarity(query, vector));
         }
-        if self.cleared || self.tombstones.contains(node_id) {
+        if self.tombstones.contains(node_id) {
             return None;
         }
         let row = self.rows.get(node_id).copied()?;
-        self.base
-            .embedding_slice_by_index(row)
-            .filter(|embedding| embedding.len() == query.len())
-            .map(|embedding| crate::search::vector::cosine_similarity(query, embedding))
+        self.base.as_ref()?.similarity(row, query)
     }
 
     fn embedding(&self, node_id: &str) -> Option<Vec<f32>> {
         if let Some(vector) = self.delta.get(node_id) {
             return Some(vector.clone());
         }
-        if self.cleared || self.tombstones.contains(node_id) {
+        if self.tombstones.contains(node_id) {
             return None;
         }
         let row = self.rows.get(node_id).copied()?;
-        self.base.get_embedding_by_row(row)
+        self.base.as_ref()?.embedding(row)
     }
 
     /// Enumerate all `(id, embedding)` rows in base-row order for persistence.
@@ -173,19 +223,18 @@ impl MmapVectorIndex {
     /// maps 1:1 to a base row. If Task 7 wires fragment mutations (delta /
     /// tombstones), this must mirror them the way `search` does.
     pub(crate) fn entries(&self) -> Vec<(String, Vec<f32>)> {
-        if self.cleared {
+        let Some(base) = &self.base else {
             return self
                 .delta
                 .iter()
                 .map(|(id, vector)| (id.clone(), vector.clone()))
                 .collect();
-        }
+        };
         self.rows
             .iter()
             .filter(|(id, _)| !self.tombstones.contains(*id))
             .filter_map(|(id, row)| {
-                self.base
-                    .get_embedding_by_row(*row)
+                base.embedding(*row)
                     .map(|embedding| (id.clone(), embedding))
             })
             .collect()
@@ -376,6 +425,26 @@ mod tests {
         idx.clear();
         assert!(!idx.remove("a"), "remove after clear must return false");
         assert!(!idx.remove("b"), "remove after clear must return false");
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn clear_releases_persisted_rows_but_preserves_delta_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("embeddings.bin");
+        write_mmap_embeddings(&path, &[("old".to_string(), vec![1.0, 0.0])]).unwrap();
+        let base = Arc::new(MmapEmbeddingIndex::open(&path).unwrap());
+        let weak = Arc::downgrade(&base);
+        let mut index = MmapVectorIndex::from_snapshot(base, &["old".to_string()]).unwrap();
+
+        assert!(weak.upgrade().is_some());
+        index.clear();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(index.dimension(), 2);
+        assert!(index.embedding("old").is_none());
+        assert!(index.insert("wrong".to_string(), vec![1.0]).is_err());
+        index.insert("new".to_string(), vec![0.0, 1.0]).unwrap();
+        assert_eq!(index.search(&[0.0, 1.0], 1), vec![("new".to_string(), 1.0)]);
     }
 
     /// CR-F8: tombstone set stays empty after clearing + removing pre-clear IDs.

@@ -84,6 +84,7 @@ mod git_apply_worktree;
 pub mod git_diff_handler;
 /// Handler for LeIndex [Git] — live git reads plus preview-gated mutations.
 pub mod git_handler;
+mod git_path_encoding;
 /// The single revision/ref gate shared by every git operation.
 pub mod git_ref;
 /// Handler for LeIndex [Git Status] — PDG-aware git status.

@@ -421,6 +421,17 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
         "search must be restored from the generation layers, not rebuilt"
     );
 
+    assert!(
+        !from_layers
+            .generation_snapshot
+            .as_ref()
+            .unwrap()
+            .artifact_dir()
+            .join("embeddings.bin")
+            .exists(),
+        "native TF-IDF hydration must not materialize a dense matrix",
+    );
+
     publish_live_generation(&storage_root, 2);
     let mut from_rebuild = hydrate_generation_instance(dir.path());
     assert!(

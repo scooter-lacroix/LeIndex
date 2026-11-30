@@ -58,6 +58,8 @@ mod node_info;
 mod pruner;
 #[cfg(feature = "storage")]
 mod snapshot;
+#[cfg(feature = "cli")]
+mod sparse_tfidf;
 mod staged_retrieval;
 mod token_index;
 mod vector_impl;
@@ -65,6 +67,8 @@ mod vector_impl;
 pub use int8_quality::*;
 pub use node_info::*;
 pub use pruner::*;
+#[cfg(feature = "cli")]
+pub(crate) use sparse_tfidf::{SparseTfidfRows, tfidf_doc_ranges};
 pub use staged_retrieval::*;
 pub use vector_impl::*;
 

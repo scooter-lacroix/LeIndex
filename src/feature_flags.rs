@@ -600,10 +600,9 @@ fn flag_store() -> &'static FlagStore {
 
 /// Log the state of all feature flags at startup (spec §12.3).
 ///
-/// Each flag is logged with its name, env-var, and effective ON/OFF state.
-/// Called from the daemon and the inline server entry points so the user can
-/// audit which workstream features are active in their deployment. The roll
-/// out plan (§12.3) requires flag state to be visible at daemon start.
+/// Reports the active flag names and active/inactive counts from daemon and
+/// inline server entry points. The rollout (§12.3) startup audit is an INFO
+/// event; deployments that filter INFO can still inspect the effective state with `leindex feature-flags`.
 pub fn log_flag_state() {
     if !tracing::enabled!(tracing::Level::INFO) {
         return;

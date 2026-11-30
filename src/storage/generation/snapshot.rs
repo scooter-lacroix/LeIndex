@@ -79,7 +79,7 @@ pub struct GenerationSnapshot {
     manifest: Manifest,
     /// Lease pinning the generation's layer blobs. Dropping the snapshot
     /// releases the pins.
-    _lease: GenerationLease,
+    _lease: Arc<GenerationLease>,
     /// Shared CAS handle used to resolve blob file paths.
     _cas: Arc<Mutex<CasStore>>,
     /// Temp-owned directory holding the decoded `Db` layer.
@@ -116,6 +116,8 @@ impl LeasedGeneration {
 
 /// Read just the PDG under the same retention lease as a full snapshot,
 /// without materializing the catalog or faulting unrelated layer pages.
+/// The visitor's output is independent of the reader borrow, so the mapped
+/// bytes cannot be returned by reference after the lease ends.
 pub(crate) fn with_current_pdg<T>(
     storage_root: &Path,
     visit: impl FnOnce(&PdgReader) -> T,
@@ -244,7 +246,7 @@ impl GenerationSnapshot {
         Ok(GenerationSnapshot {
             storage_root,
             manifest,
-            _lease: lease,
+            _lease: Arc::new(lease),
             _cas: cas,
             _db_tempdir: db_tempdir,
             db_path,
@@ -262,6 +264,16 @@ impl GenerationSnapshot {
     pub(crate) fn release_vector_layers(&mut self) {
         self.neural = None;
         self.tfidf = None;
+    }
+
+    /// Transfer the mapped TF-IDF data together with its pin. A search index
+    /// may outlive this snapshot during a failed reload and must not release
+    /// the last CAS lease until it drops its mapped rows.
+    #[cfg(feature = "cli")]
+    pub(crate) fn take_tfidf_layer(&mut self) -> Option<(TfidfReader, Arc<GenerationLease>)> {
+        self.tfidf
+            .take()
+            .map(|reader| (reader, Arc::clone(&self._lease)))
     }
 
     /// Drop the source graph mapping once its independent heap copy exists.

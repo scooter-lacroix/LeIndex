@@ -677,12 +677,7 @@ impl MmapEmbeddingIndex {
                 let id = self.read_node_id(i)?;
                 // Use borrowed slice path — no heap allocation per row.
                 let embedding = self.embedding_slice_by_index(i as u32)?;
-                let dot: f32 = query.iter().zip(embedding.iter()).map(|(a, b)| a * b).sum();
-                let emb_norm: f32 = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if emb_norm < 1e-9 {
-                    return None;
-                }
-                let similarity = dot / (query_norm * emb_norm);
+                let similarity = cosine_against_nonzero_row(query, query_norm, embedding)?;
                 Some((id, similarity))
             })
             .collect();
@@ -801,6 +796,21 @@ impl MmapEmbeddingIndex {
             .map(<[f32]>::to_vec)
             .unwrap_or_default()
     }
+}
+
+/// Score a dense row using an already computed query norm. Zero-length
+/// vectors don't rank. Used by legacy maps and transient rows from CAS.
+pub(crate) fn cosine_against_nonzero_row(
+    query: &[f32],
+    query_norm: f32,
+    row: &[f32],
+) -> Option<f32> {
+    let dot: f32 = query.iter().zip(row.iter()).map(|(a, b)| a * b).sum();
+    let norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm < 1e-9 {
+        return None;
+    }
+    Some(dot / (query_norm * norm))
 }
 
 fn read_node_id_from_mmap(

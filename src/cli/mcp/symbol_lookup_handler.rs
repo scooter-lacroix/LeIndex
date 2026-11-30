@@ -641,14 +641,17 @@ fn usage_sites_body(
         _ => crate::cli::mcp::usages::UsageKind::Match,
     };
     let query = crate::cli::mcp::usages::UsageQuery::from_symbol(kind, symbol);
-    let (sites, scanned, more) =
+    let (sites, scanned, incomplete) =
         crate::cli::mcp::usages::sites_in_project(env.project_root, &query, || {
             env.budget.elapsed(env.started)
         });
     let mut chars = char_budget.saturating_sub(160);
     let mut body: Vec<Value> = Vec::with_capacity(sites.len());
     for site in &sites {
-        let cost = 32 + site.file.len() + site.site.site_line.len();
+        let cost = 32
+            + site.file.len()
+            + site.site.site_line.len()
+            + site.site.enclosing.as_ref().map_or(0, String::len);
         if !body.is_empty() && cost > chars {
             break;
         }
@@ -673,8 +676,9 @@ fn usage_sites_body(
         },
         "sites": body,
         "sites_total": sites.len(),
-        "sites_truncated": more || body.len() < sites.len(),
-        "sites_scan_incomplete": more,
+        "sites_truncated": !incomplete.is_empty() || body.len() < sites.len(),
+        "sites_scan_incomplete": !incomplete.is_empty(),
+        "sites_scan_incomplete_reasons": incomplete,
         "languages_covered": languages,
         "files_scanned": scanned,
         "language_coverage": "rust, python, typescript, javascript (tsx/jsx have no wired grammar and are skipped)",
@@ -1280,6 +1284,33 @@ mod tests {
         };
         let env = env_for(&pdg, dir.path(), LookupKind::Construct);
         let body = usage_sites_body(&env, &node, "Widget", 8000);
+
+        let args = serde_json::json!({"symbol": "Widget", "kind": "construct"});
+        let through_l1 = |body: &Value| {
+            let trimmed = crate::cli::mcp::output::trim_llm_payload("leindex_symbol_lookup", body);
+            let text = crate::cli::mcp::output::render_tool_output_plain(
+                "leindex_symbol_lookup",
+                &trimmed,
+                &args,
+            );
+            (trimmed, text)
+        };
+        let (_, rendered) = through_l1(&body);
+        assert!(!rendered.contains("scan incomplete"), "{rendered}");
+
+        std::fs::write(dir.path().join("src/large.rs"), vec![b' '; 1024 * 1024 + 1])
+            .expect("oversized source");
+        let (partial, rendered) = through_l1(&usage_sites_body(&env, &node, "Widget", 8000));
+        assert_eq!(partial["sites_scan_incomplete"], true);
+        assert_eq!(
+            partial["sites_scan_incomplete_reasons"],
+            serde_json::json!(["file_too_large"])
+        );
+        assert!(
+            rendered.contains("scan incomplete, 1 found so far: source file exceeded 1 MiB"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("src/lib.rs:6"), "{rendered}");
 
         let sites = body["sites"].as_array().expect("sites array");
         assert_eq!(sites.len(), 1, "only the true literal: {sites:?}");

@@ -11,6 +11,11 @@ use crate::graph::pdg::{
 
 use super::merge::needs_external_normalization;
 
+/// Small graphs finish their digests before it pays to start a Rayon worker
+/// pool. In particular, a one-shot read must not start background workers to
+/// hash a few hundred records. Large graphs keep the parallel path.
+const PARALLEL_FINGERPRINT_MIN_RECORDS: usize = 2048;
+
 struct Blake3FormatWriter<'a>(&'a mut blake3::Hasher);
 
 impl std::fmt::Write for Blake3FormatWriter<'_> {
@@ -80,8 +85,12 @@ fn edge_record(
     Some((source, target, edge))
 }
 
-fn update_sorted(hasher: &mut blake3::Hasher, mut records: Vec<[u8; 32]>) {
-    records.par_sort_unstable();
+fn update_sorted(hasher: &mut blake3::Hasher, mut records: Vec<[u8; 32]>, parallel_at: usize) {
+    if records.len() >= parallel_at {
+        records.par_sort_unstable();
+    } else {
+        records.sort_unstable();
+    }
     for record in records {
         hasher.update(&record);
     }
@@ -90,31 +99,31 @@ fn update_sorted(hasher: &mut blake3::Hasher, mut records: Vec<[u8; 32]>) {
 /// Stable resident PDG fingerprint. Changes to the graph must not reuse an
 /// unrelated search snapshot, even when its node/edge counts happen to agree.
 pub(crate) fn pdg_search_fingerprint(pdg: &ProgramDependenceGraph) -> String {
+    resident_search_fingerprint(pdg, PARALLEL_FINGERPRINT_MIN_RECORDS)
+}
+
+fn resident_search_fingerprint(pdg: &ProgramDependenceGraph, parallel_at: usize) -> String {
+    let node_digest_at = |index| pdg.get_node(index).map(|node| node_digest(node, false));
+    let edge_digest_at = |index| {
+        let (source, target, edge) = edge_record(pdg, index)?;
+        Some(edge_digest(source, target, edge, false))
+    };
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"leindex-pdg-search-v2");
-
-    // Hash records independently and sort, so the result is order-independent
-    // and collecting the record digests can be spread across threads.
-    let node_ids: Vec<_> = pdg.node_indices().collect();
-    update_sorted(
-        &mut hasher,
-        node_ids
-            .par_iter()
-            .filter_map(|&index| pdg.get_node(index).map(|node| node_digest(node, false)))
-            .collect(),
-    );
-
-    let edge_ids: Vec<_> = pdg.edge_indices().collect();
-    update_sorted(
-        &mut hasher,
-        edge_ids
-            .par_iter()
-            .filter_map(|&index| {
-                let (source, target, edge) = edge_record(pdg, index)?;
-                Some(edge_digest(source, target, edge, false))
-            })
-            .collect(),
-    );
+    let nodes = if pdg.node_count() >= parallel_at {
+        let indices: Vec<_> = pdg.node_indices().collect();
+        indices.into_par_iter().filter_map(node_digest_at).collect()
+    } else {
+        pdg.node_indices().filter_map(node_digest_at).collect()
+    };
+    update_sorted(&mut hasher, nodes, parallel_at);
+    let edges = if pdg.edge_count() >= parallel_at {
+        let indices: Vec<_> = pdg.edge_indices().collect();
+        indices.into_par_iter().filter_map(edge_digest_at).collect()
+    } else {
+        pdg.edge_indices().filter_map(edge_digest_at).collect()
+    };
+    update_sorted(&mut hasher, edges, parallel_at);
     hasher.finalize().to_hex().to_string()
 }
 
@@ -136,15 +145,19 @@ pub(crate) fn persisted_search_identity_from_graph(
         }
     }
     let node_count = by_id.len();
-    let nodes: Vec<_> = by_id.into_values().collect();
-    update_sorted(
-        &mut hasher,
+    let nodes = if node_count >= PARALLEL_FINGERPRINT_MIN_RECORDS {
+        let nodes: Vec<_> = by_id.into_values().collect();
         nodes
-            .par_iter()
+            .into_par_iter()
             .map(|node| node_digest(node, true))
-            .collect(),
-    );
-    drop(nodes);
+            .collect()
+    } else {
+        by_id
+            .into_values()
+            .map(|node| node_digest(node, true))
+            .collect()
+    };
+    update_sorted(&mut hasher, nodes, PARALLEL_FINGERPRINT_MIN_RECORDS);
 
     let mut by_key: HashMap<EdgeKey<'_>, &Edge> = HashMap::with_capacity(pdg.edge_count());
     for index in pdg.edge_indices() {
@@ -153,17 +166,22 @@ pub(crate) fn persisted_search_identity_from_graph(
         }
     }
     let edge_count = by_key.len();
-    let edges: Vec<_> = by_key.into_iter().collect();
-    update_sorted(
-        &mut hasher,
-        edges
-            .par_iter()
-            .map(|&((source, target, _), edge)| edge_digest(source, target, edge, true))
-            .collect(),
-    );
+    let digest_edge =
+        |((source, target, _), edge): (EdgeKey<'_>, &Edge)| edge_digest(source, target, edge, true);
+    let edges = if edge_count >= PARALLEL_FINGERPRINT_MIN_RECORDS {
+        let edges: Vec<_> = by_key.into_iter().collect();
+        edges.into_par_iter().map(digest_edge).collect()
+    } else {
+        by_key.into_iter().map(digest_edge).collect()
+    };
+    update_sorted(&mut hasher, edges, PARALLEL_FINGERPRINT_MIN_RECORDS);
     (
         node_count,
         edge_count,
         hasher.finalize().to_hex().to_string(),
     )
 }
+
+#[cfg(test)]
+#[path = "fingerprint_test.rs"]
+mod tests;

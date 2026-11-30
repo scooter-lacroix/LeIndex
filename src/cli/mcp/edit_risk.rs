@@ -99,9 +99,9 @@ pub(crate) fn compute_signals(
                 .unwrap_or(0);
             let decl_line = original[line_start..].lines().next().unwrap_or_default();
             let decl_head = decl_line.trim_start();
-            let is_pub = decl_head.starts_with("pub ")
-                || decl_head.starts_with("pub(")
-                || decl_head.starts_with("pub\r");
+            let is_pub = decl_head
+                .strip_prefix("pub")
+                .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace));
             if is_pub && range_touched(edit_ranges, node.byte_range.0) {
                 pub_signature_touched = true;
             }

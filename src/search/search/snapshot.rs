@@ -98,7 +98,7 @@ impl SearchEngine {
     pub(crate) fn restore_from_search_snapshot(
         &mut self,
         mut snapshot: SearchSnapshot,
-        tfidf_mmap: Arc<MmapEmbeddingIndex>,
+        tfidf_mmap: Arc<dyn PersistedVectorRows>,
         neural_mmap: Option<Arc<MmapEmbeddingIndex>>,
         neural_tier_mmaps: Vec<Arc<MmapEmbeddingIndex>>,
         fragment_mmap: Option<Arc<MmapEmbeddingIndex>>,
@@ -107,11 +107,11 @@ impl SearchEngine {
     ) -> Result<usize, String> {
         validate_snapshot_shape(
             &snapshot,
-            &tfidf_mmap,
+            tfidf_mmap.as_ref(),
             neural_mmap.as_ref(),
             expected_neural_dim,
         )?;
-        let nodes = hydrate_snapshot_nodes(&snapshot, &tfidf_mmap)?;
+        let nodes = hydrate_snapshot_nodes(&snapshot, tfidf_mmap.as_ref())?;
         let per_node: Vec<Vec<u32>> = snapshot
             .nodes
             .iter_mut()
@@ -130,7 +130,7 @@ impl SearchEngine {
             .map(|node| node.node_id.clone())
             .collect::<Vec<_>>();
         staged.vector_index = VectorIndexImpl::Mmap(
-            MmapVectorIndex::from_snapshot(tfidf_mmap, &node_ids)
+            MmapVectorIndex::from_rows(tfidf_mmap, &node_ids)
                 .map_err(|error| format!("failed to build mmap vector index: {error}"))?,
         );
         if let Some(mmap) = neural_mmap.as_ref() {
@@ -358,7 +358,7 @@ impl SearchEngine {
 /// Returns the first inconsistency as an error string.
 fn validate_snapshot_shape(
     snapshot: &SearchSnapshot,
-    tfidf_mmap: &MmapEmbeddingIndex,
+    tfidf_mmap: &dyn PersistedVectorRows,
     neural_mmap: Option<&Arc<MmapEmbeddingIndex>>,
     expected_neural_dim: Option<usize>,
 ) -> Result<(), String> {
@@ -412,7 +412,7 @@ fn validate_snapshot_shape(
 /// (a structural inconsistency — the snapshot would be unusable).
 fn hydrate_snapshot_nodes(
     snapshot: &SearchSnapshot,
-    tfidf_mmap: &MmapEmbeddingIndex,
+    tfidf_mmap: &dyn PersistedVectorRows,
 ) -> Result<Vec<NodeInfo>, String> {
     let mut nodes = Vec::with_capacity(snapshot.nodes.len());
     let mut missing_tfidf = 0usize;

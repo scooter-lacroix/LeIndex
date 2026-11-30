@@ -949,6 +949,16 @@ impl TfidfReader {
         (0..self.num_entries).map(move |i| self.entry_at(i))
     }
 
+    /// Iterate an ordinal span in O(number of returned entries), without
+    /// advancing a decoding iterator across the entire discarded prefix.
+    #[cfg(feature = "cli")]
+    pub(crate) fn entries_in_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = TfidfEntry> + '_ {
+        (range.start..range.end.min(self.num_entries)).map(move |index| self.entry_at(index))
+    }
+
     /// Look up the TF-IDF value for a `(doc_id, term_id)` pair via binary
     /// search. Assumes the writer stored entries in ascending `(doc_id, term_id)`
     /// order, which the WS4 writer produces.

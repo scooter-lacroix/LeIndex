@@ -838,6 +838,7 @@ Supports both single symbol and batch mode (up to 20 symbols per call).
     "symbol": { "type": "string", "description": "Symbol name to look up (single symbol)" },
     "symbols": { "type": "array", "items": { "type": "string" }, "description": "Batch mode: look up multiple symbols in one call (max 20)" },
     "project_path": { "type": "string", "description": "Project directory (auto-indexes on first use)" },
+    "kind": { "type": "string", "enum": ["relations", "construct", "match", "tests"], "default": "relations" },
     "token_budget": { "type": "integer", "default": 1500 },
     "include_source": { "type": "boolean", "default": false },
     "include_callers": { "type": "boolean", "default": true },
@@ -849,6 +850,15 @@ Supports both single symbol and batch mode (up to 20 symbols per call).
 ```
 
 > **Note:** Provide either `symbol` (single) or `symbols` (batch), not both. The `required` array is empty because either field satisfies the requirement.
+
+Use `kind: "construct"` or `kind: "match"` for syntax-based usage sites in
+Rust, Python, TypeScript, and JavaScript. The scan considers up to 4,000 eligible
+files of at most 1 MiB each, retains at most 500 sites, and cooperatively checks
+the request deadline. If the search is incomplete, `sites_scan_incomplete_reasons`
+identifies the cause(s): `deadline`, `file_cap`, `site_cap`, `file_too_large`,
+`walk_error`, `read_error`, or `parse_error`. A response that drops retained sites
+only to fit its output budget sets `sites_truncated` without marking the scan
+incomplete. An incomplete result is not evidence that no other sites exist.
 
 **Example (single):**
 

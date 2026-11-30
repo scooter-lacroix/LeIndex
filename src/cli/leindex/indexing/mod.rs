@@ -1580,7 +1580,7 @@ impl LeIndex {
                 .with_context(|| {
                     format!("Failed to open active generation at {}", active.display())
                 })?;
-        self.load_from_storage_inner_at(false, Some(&active_storage), active, None)
+        self.load_from_storage_inner_at(false, Some(&active_storage), active, None, None)
     }
 
     /// Re-hydrate from the CURRENT generation even when a generation snapshot
@@ -1671,9 +1671,17 @@ impl LeIndex {
         // absent, hydration takes the rebuild path. `persist_artifacts` stays
         // false — the generation read path never writes legacy artifacts back
         // into the store.
-        if !pdg_only && let Err(error) = layer_artifacts::materialize_search_artifacts(&snapshot) {
-            warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
-        }
+        let sparse_tfidf = if pdg_only {
+            None
+        } else {
+            match layer_artifacts::materialize_search_artifacts(&mut snapshot) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
+                    None
+                }
+            }
+        };
         snapshot.release_vector_layers();
         let artifact_path = snapshot
             .db_path()
@@ -1704,6 +1712,7 @@ impl LeIndex {
             Some(&generation_db),
             artifact_path,
             prebuilt_pdg,
+            sparse_tfidf,
         )?;
         self.hydrated_generation
             .store(snapshot.generation(), std::sync::atomic::Ordering::Release);
@@ -1737,11 +1746,11 @@ impl LeIndex {
                 .with_context(|| {
                     format!("Failed to open active generation at {}", active.display())
                 })?;
-        self.load_from_storage_inner_at(true, Some(&active_storage), active, None)
+        self.load_from_storage_inner_at(true, Some(&active_storage), active, None, None)
     }
 
     fn load_from_storage_inner(&mut self, pdg_only: bool) -> Result<()> {
-        self.load_from_storage_inner_at(pdg_only, None, self.storage_path.clone(), None)
+        self.load_from_storage_inner_at(pdg_only, None, self.storage_path.clone(), None, None)
     }
 }
 
