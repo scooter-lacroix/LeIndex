@@ -360,7 +360,7 @@ fn test_destructive_shapes_need_their_explicit_flags() {
         &json!({ "target": "-fd", "clean": true }),
     )
     .unwrap();
-    assert_eq!(clean, ["clean", "-fd", "-f"]);
+    assert_eq!(clean, ["clean", "-d", "-f"]);
 
     // Force-push without force:true never builds.
     let no_force = plan_argv(
@@ -899,7 +899,7 @@ fn test_clean_only_accepts_the_documented_targets() {
             &json!({ "target": good, "clean": true }),
         )
         .unwrap_or_else(|error| panic!("'{good}' is documented and must build: {error}"));
-        assert_eq!(argv, ["clean", good, "-f"], "{good}");
+        assert_eq!(argv, ["clean", "-d", "-f"], "{good}");
     }
 }
 

@@ -642,7 +642,9 @@ fn usage_sites_body(
     };
     let query = crate::cli::mcp::usages::UsageQuery::from_symbol(kind, symbol);
     let (sites, scanned, more) =
-        crate::cli::mcp::usages::sites_in_project(env.project_root, &query);
+        crate::cli::mcp::usages::sites_in_project(env.project_root, &query, || {
+            env.budget.elapsed(env.started)
+        });
     let mut chars = char_budget.saturating_sub(160);
     let mut body: Vec<Value> = Vec::with_capacity(sites.len());
     for site in &sites {
@@ -672,6 +674,7 @@ fn usage_sites_body(
         "sites": body,
         "sites_total": sites.len(),
         "sites_truncated": more || body.len() < sites.len(),
+        "sites_scan_incomplete": more,
         "languages_covered": languages,
         "files_scanned": scanned,
         "language_coverage": "rust, python, typescript, javascript (tsx/jsx have no wired grammar and are skipped)",

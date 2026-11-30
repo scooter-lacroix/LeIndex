@@ -5,9 +5,8 @@ pub(super) fn render_symbol_lookup(data: &Value, color: bool) -> String {
     // `src/cli/mcp/symbol_lookup_handler.rs::lookup_single_symbol`):
     //   { symbol, type, file, byte_range, complexity, language,
     //     callers, callees, impact_radius, [source] }
-    // where each caller/callee entry is { name, file, type } (no
-    // `line` field). Older renderers read `file_path` / `line` /
-    // `symbol_type` / `signature` and end up emitting mostly blanks.
+    // where relations have { name, file, type } and resolved callers can also
+    // have the actual call-site line number and source.
     //
     // Batch mode (`lookup_symbols_batch`) returns the wrapper
     //   { batch: true, count, results: [ ...singleSymbolEntries ] }
@@ -107,23 +106,7 @@ pub(super) fn render_symbol_relationships(
     // rows the producer had counted and reported nothing, so a partial list
     // read as the complete set.
     for entry in entries {
-        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let file = entry.get("file").and_then(|v| v.as_str()).unwrap_or("");
-        let typ = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        out.push_str(&format!(
-            "    {arrow} {}{}{} {}{}{}{}\n",
-            if color { LIGHT_CYAN } else { "" },
-            name,
-            if color { RESET } else { "" },
-            if color { DIM } else { "" },
-            file,
-            if typ.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", typ)
-            },
-            if color { RESET } else { "" },
-        ));
+        out.push_str(&render_relationship(entry, arrow, color));
     }
     // The next-page instruction is what makes a budgeted list actionable:
     // without it the caller cannot reach the entries the producer withheld,
@@ -160,6 +143,36 @@ pub(super) fn render_symbol_relationships(
             entries.len(),
             if color { RESET } else { "" },
         ));
+    }
+    out
+}
+
+fn render_relationship(entry: &Value, arrow: &str, color: bool) -> String {
+    use std::fmt::Write as _;
+
+    let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
+    let file = entry.get("file").and_then(Value::as_str).unwrap_or("");
+    let highlight = if color { LIGHT_CYAN } else { "" };
+    let dim = if color { DIM } else { "" };
+    let reset = if color { RESET } else { "" };
+    let mut out = format!("    {arrow} {highlight}{name}{reset} {dim}{file}");
+    if let Some(line) = entry.get("line").and_then(Value::as_u64) {
+        let _ = write!(out, ":{line}");
+    }
+    if let Some(kind) = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = write!(out, " [{kind}]");
+    }
+    let _ = writeln!(out, "{reset}");
+    if let Some(site) = entry
+        .get("call_site")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "      {dim}{site}{reset}");
     }
     out
 }
@@ -309,9 +322,6 @@ fn render_usage_sites(data: &Value, color: bool) -> String {
         return String::new();
     };
     let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("sites");
-    if entries.is_empty() {
-        return format!("\n  {} (0):\n", kind);
-    }
     let mut out = format!("\n  {} ({}):\n", kind, entries.len());
     // No renderer-side cap: `sites_truncated` is the producer's contract, and
     // the producer already fits the list inside the response character budget.
@@ -351,7 +361,13 @@ fn render_usage_sites(data: &Value, color: bool) -> String {
             .get("sites_total")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        out.push_str(&format!("    ... (truncated, {total} total)\n"));
+        if data.get("sites_scan_incomplete").and_then(Value::as_bool) == Some(true) {
+            out.push_str(&format!(
+                "    ... (scan incomplete, {total} found so far)\n"
+            ));
+        } else {
+            out.push_str(&format!("    ... (truncated, {total} total)\n"));
+        }
     }
     out
 }

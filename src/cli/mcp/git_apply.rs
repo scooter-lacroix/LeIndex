@@ -151,9 +151,8 @@ fn head_oid(root: &Path) -> Option<String> {
 /// default message — so the oid goes in the STATE, not the argv. A moved name
 /// then changes the state, and the reviewed token no longer applies.
 ///
-/// Branch deletion (`-d <branch>`) and `clean -fd` name no revision, so they
-/// bind nothing extra: for them HEAD + index already cover what the command
-/// acts on.
+/// Destructive worktree operations also bind a bounded, byte-exact snapshot
+/// of the affected paths. Branch deletion does not observe the filesystem.
 pub(crate) fn state_binding(
     root: &Path,
     op: &str,
@@ -182,9 +181,18 @@ pub(crate) fn state_binding(
     // the token, and the capture below re-checks them before publishing.
     state.push('\u{0}');
     state.push_str(&merge_parent_ids(root).join(","));
-    for oid in resolved_target_oids(root, op, argv) {
+    let targets = resolved_target_oids(root, op, argv);
+    for oid in &targets {
         state.push('\u{0}');
-        state.push_str(&oid);
+        state.push_str(oid);
+    }
+    let reset_target = targets
+        .first()
+        .filter(|oid| is_oid(oid))
+        .map(String::as_str);
+    if let Some(worktree) = super::git_apply_worktree::digest(root, argv, reset_target)? {
+        state.push('\u{0}');
+        state.push_str(&worktree);
     }
     Ok(state)
 }
@@ -369,6 +377,20 @@ pub(crate) fn token_now(root: &Path, op: &str, argv: &[String]) -> Result<String
     ))
 }
 
+/// Filesystem and Git subprocess probes must not block the async worker.
+pub(crate) async fn token_now_async(
+    root: &Path,
+    op: &str,
+    argv: &[String],
+) -> Result<String, JsonRpcError> {
+    let (root, op, argv) = (root.to_path_buf(), op.to_owned(), argv.to_vec());
+    tokio::task::spawn_blocking(move || token_now(&root, &op, &argv))
+        .await
+        .map_err(|error| {
+            JsonRpcError::internal_error(format!("git preview probe failed: {error}"))
+        })?
+}
+
 // ---------------------------------------------------------------------------
 // Rails
 // ---------------------------------------------------------------------------
@@ -422,11 +444,11 @@ async fn validate_before_apply(
     }
 
     if let Some(token) = token {
-        let expected = token_now(root, op, argv)?;
+        let expected = token_now_async(root, op, argv).await?;
         if token != expected {
             return Err(JsonRpcError::invalid_params_with_suggestion(
                 "preview_token does not match this operation: the plan it identifies has \
-                 changed (argv, HEAD or the index moved since it was issued)"
+                 changed (arguments, refs, index or affected worktree moved since it was issued)"
                     .to_string(),
                 "Request a fresh plan and review it before applying".to_string(),
             ));
@@ -1239,7 +1261,7 @@ fn head_branch(root: &Path) -> Option<String> {
 /// Called both after the (potentially slow) rail checks and again right after a
 /// whole-index capture: the caller could have raced either window, and a cheap
 /// comparison is worth more than the mutation it guards.
-fn reverify_token(
+async fn reverify_token(
     root: &Path,
     op: &str,
     argv: &[String],
@@ -1249,7 +1271,7 @@ fn reverify_token(
     let Some(supplied) = args.get("preview_token").and_then(Value::as_str) else {
         return Ok(());
     };
-    if supplied == token_now(root, op, argv)? {
+    if supplied == token_now_async(root, op, argv).await? {
         return Ok(());
     }
     Err(JsonRpcError::invalid_params_with_suggestion(
@@ -1295,7 +1317,8 @@ async fn publish_whole_index_commit(
         argv,
         args,
         "Request a fresh plan and review it before applying",
-    )?;
+    )
+    .await?;
     let (oid, warnings) = run_validated_commit(root, &plan).await?;
     Ok((Some(oid), warnings))
 }
@@ -1375,7 +1398,7 @@ pub(crate) async fn handle(op: &str, root: &Path, args: &Value) -> Result<Value,
 
     // Re-verify the token AFTER the (potentially slow) rail checks: the
     // caller could have raced the window. Cheap; correctness first.
-    reverify_token(root, op, &argv, args, "Request a fresh plan")?;
+    reverify_token(root, op, &argv, args, "Request a fresh plan").await?;
 
     let (published, publish_warnings) = publish_whole_index_commit(root, op, &argv, args).await?;
     let output = match &published {

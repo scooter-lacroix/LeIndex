@@ -217,6 +217,18 @@ fn test_render_test_targets_prints_every_budgeted_entry() {
     }
 }
 
+#[test]
+fn test_render_empty_partial_usage_scan_does_not_claim_no_matches() {
+    use crate::cli::mcp::output::trim::trim_llm_payload;
+    let data = v(r#"{
+        "symbol": "Foo", "kind": "construct", "sites": [],
+        "sites_total": 0, "sites_truncated": true, "sites_scan_incomplete": true
+    }"#);
+    let data = trim_llm_payload("leindex_symbol_lookup", &data);
+    let text = render_tool_output("leindex.symbol-lookup", &data, &v(r#"{"symbol":"Foo"}"#));
+    assert!(text.contains("scan incomplete, 0 found so far"), "{text}");
+}
+
 /// A budget-page of callers must tell the client how to fetch the rest.
 ///
 /// The handler pages the list and reports `callers_total` +

@@ -38,27 +38,24 @@ impl LeIndex {
             self.project_id, pdg_only
         );
 
-        // The search snapshot does not depend on the graph until it is
-        // *validated* against it, so decode and restore it on another thread
-        // while this one reads the graph out of SQLite. The two halves cost
-        // about the same, so a cold search pays for one of them, not both.
-        let (pdg_loaded, prepared) = std::thread::scope(|scope| {
-            let restoring = (!pdg_only).then(|| {
-                let path = artifact_path.clone();
-                scope.spawn(move || Self::load_snapshot_engine(&path))
-            });
-            // A prebuilt graph (decoded from the generation's Pdg layer, D4)
-            // replaces the SQL catalog read entirely.
-            let pdg_loaded = match prebuilt_pdg {
-                Some(pdg) => Ok(pdg),
-                None => match storage_override {
-                    Some(storage) => crate::storage::pdg_store::load_pdg(storage, &self.project_id),
-                    None => crate::storage::pdg_store::load_pdg(&self.storage, &self.project_id),
-                },
-            };
-            let prepared = restoring.and_then(|handle| handle.join().ok());
-            (pdg_loaded, prepared)
-        });
+        // Overlap snapshot restore with SQLite reads on the legacy path.
+        // The generation path already owns its decoded graph here, so a
+        // restore thread has no work to overlap. Load the snapshot inline
+        // below, after normalizing the graph.
+        let (pdg_loaded, prepared) = if let Some(pdg) = prebuilt_pdg {
+            (Ok(pdg), None)
+        } else {
+            std::thread::scope(|scope| {
+                let restoring = (!pdg_only).then(|| {
+                    let path = artifact_path.clone();
+                    scope.spawn(move || Self::load_snapshot_engine(&path))
+                });
+                let storage = storage_override.unwrap_or(&self.storage);
+                let pdg_loaded = crate::storage::pdg_store::load_pdg(storage, &self.project_id);
+                let prepared = restoring.and_then(|handle| handle.join().ok());
+                (pdg_loaded, prepared)
+            })
+        };
         let mut pdg = pdg_loaded.context("Failed to load PDG from storage")?;
         #[cfg(feature = "community")]
         if let Err(error) = crate::storage::community_store::load_community_memberships(
@@ -323,37 +320,8 @@ impl LeIndex {
         }
         self.search_engine = restored.engine;
 
-        #[cfg(feature = "onnx")]
-        {
-            // B1: the query-time embedder follows the same ladder as index
-            // construction and enrichment — remote endpoint first (helper
-            // logs its own degradation), then local ONNX, never hard-failing.
-            // `self.search_engine` is already the restored engine (assigned
-            // just above), so passing it lets the gate count the sidecar rows
-            // this graph's node IDs can actually reach.
-            #[cfg(feature = "remote-embeddings")]
-            let decision = query_remote_embedder(
-                &tfidf_embedder,
-                artifact_path,
-                &crate::config::LeIndexConfig::load_cached()
-                    .indexing
-                    .embeddings,
-                &self.search_engine,
-            );
-            #[cfg(not(feature = "remote-embeddings"))]
-            let decision = QueryNeuralDecision::FollowLocal;
-
-            let fallback = index_builder::HybridEmbedder::tfidf_only(tfidf_embedder.clone());
-            self.embedder = Some(resolve_query_embedder_from_decision(
-                decision,
-                tfidf_embedder,
-                fallback,
-            ));
-        }
-        #[cfg(not(feature = "onnx"))]
-        {
-            self.embedder = Some(index_builder::HybridEmbedder::tfidf_only(tfidf_embedder));
-        }
+        let embedder = index_builder::HybridEmbedder::tfidf_only(tfidf_embedder);
+        self.embedder = Some(self.restored_query_embedder(artifact_path, embedder));
 
         if let Err(err) = self.load_stats_from_path(artifact_path) {
             warn!("Failed to load persisted index stats: {err:#}");
@@ -367,6 +335,45 @@ impl LeIndex {
             restored.indexed_count
         );
         true
+    }
+
+    /// A persisted project with no searchable neural rows cannot benefit
+    /// from creating an embedding client (which can initialize HTTP/TLS and
+    /// start a managed service on every load). Keep the configured ladder
+    /// when rows actually exist, or if the local reranker could use the
+    /// selected embedder independently of retrieval.
+    fn restored_query_embedder(
+        &self,
+        artifact_path: &std::path::Path,
+        fallback: index_builder::HybridEmbedder,
+    ) -> index_builder::HybridEmbedder {
+        #[cfg(feature = "onnx")]
+        {
+            let cfg = crate::config::LeIndexConfig::load_cached();
+            let local_rerank =
+                crate::cli::leindex::rerank_effectively_enabled_with_override(&cfg.search)
+                    && crate::cli::leindex::effective_rerank_backend(&cfg.search) != "system-one";
+            if self.search_engine.has_searchable_neural_vectors() || local_rerank {
+                // The configured provider must still match the space of the
+                // stored vectors. Keep all of the existing identity and
+                // tier checks, even if the restored rows are fragments only.
+                let tfidf = fallback.tfidf();
+                #[cfg(feature = "remote-embeddings")]
+                let decision = query_remote_embedder(
+                    tfidf,
+                    artifact_path,
+                    &cfg.indexing.embeddings,
+                    &self.search_engine,
+                );
+                #[cfg(not(feature = "remote-embeddings"))]
+                let decision = QueryNeuralDecision::FollowLocal;
+
+                return resolve_query_embedder_from_decision(decision, tfidf.clone(), fallback);
+            }
+        }
+        #[cfg(not(all(feature = "onnx", feature = "remote-embeddings")))]
+        let _ = artifact_path;
+        fallback
     }
 
     /// Rebuild the TF-IDF search index from the PDG. Reuses a persisted embedder
@@ -439,42 +446,7 @@ impl LeIndex {
         // to keep this function under the CCN-15 gate.
         self.restore_fragment_layer_from_snapshot(artifact_path);
 
-        // VAL-ONNX-001: upgrade to a neural-capable embedder for query time.
-        // B1: ladder mirrors construction/enrichment — remote endpoint first,
-        // then local ONNX, never hard-failing.
-        #[cfg(feature = "onnx")]
-        {
-            if let Some(tfidf) =
-                index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
-                    .ok()
-                    .flatten()
-            {
-                // `restore_persisted_neural_embeddings` above has already run,
-                // so `self.search_engine` holds this generation's nodes and the
-                // gate can count which sidecar rows they actually reach.
-                #[cfg(feature = "remote-embeddings")]
-                let decision = query_remote_embedder(
-                    &tfidf,
-                    artifact_path,
-                    &crate::config::LeIndexConfig::load_cached()
-                        .indexing
-                        .embeddings,
-                    &self.search_engine,
-                );
-                #[cfg(not(feature = "remote-embeddings"))]
-                let decision = QueryNeuralDecision::FollowLocal;
-
-                self.embedder = Some(resolve_query_embedder_from_decision(
-                    decision, tfidf, embedder,
-                ));
-            } else {
-                self.embedder = Some(embedder);
-            }
-        }
-        #[cfg(not(feature = "onnx"))]
-        {
-            self.embedder = Some(embedder);
-        }
+        self.embedder = Some(self.restored_query_embedder(artifact_path, embedder));
 
         if persist_artifacts && let Some(embedder) = &self.embedder {
             // The rebuild path only runs when the snapshot identity

@@ -1111,14 +1111,28 @@ fn test_persisted_search_identity_matches_layer_with_duplicate_node_ids() {
     });
     let ext_dup = pdg.add_node(crate::graph::pdg::Node {
         id: external_id.to_string(),
-        node_type: crate::graph::pdg::NodeType::External,
-        name: "serde::Serialize".to_string(),
-        file_path: Arc::from("src/a.rs"),
+        // The later surviving record must also be normalized on hydration.
+        node_type: crate::graph::pdg::NodeType::Function,
+        name: "Serialize".to_string(),
+        file_path: Arc::from("src/other.rs"),
         byte_range: (0, 0),
-        complexity: 1,
-        language: "external".to_string(),
+        complexity: 2,
+        language: "external:serde".to_string(),
     });
-    pdg.add_call_edges(vec![(main, ext), (main, ext_dup)]);
+    for (target, confidence, call_count) in [(ext, 0.5, 1), (ext_dup, f32::NAN, 4)] {
+        pdg.add_edge(
+            main,
+            target,
+            crate::graph::pdg::Edge {
+                edge_type: EdgeType::Call,
+                metadata: crate::graph::pdg::EdgeMetadata {
+                    confidence: Some(confidence),
+                    call_count: Some(call_count),
+                    ..crate::graph::pdg::EdgeMetadata::empty()
+                },
+            },
+        );
+    }
 
     let identity = super::persistence::persisted_search_identity_from_graph(&pdg);
 

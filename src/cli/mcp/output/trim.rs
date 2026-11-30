@@ -428,6 +428,7 @@ fn trim_symbol_lookup_single(data: &Value) -> Value {
         "sites",
         "sites_total",
         "sites_truncated",
+        "sites_scan_incomplete",
         "languages_covered",
         "files_scanned",
         "language_coverage",

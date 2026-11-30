@@ -363,7 +363,7 @@ pub(crate) fn git_output_capped(
 /// these two reader threads for the same reason). The byte cap alone does not
 /// save us: we only notice overflow after seeing it on OUR side, which never
 /// happens while the child is stuck on a full stderr pipe.
-fn drain_git_output(
+pub(super) fn drain_git_output(
     mut child: std::process::Child,
     cap: u64,
 ) -> Result<(Vec<u8>, bool), std::io::Error> {

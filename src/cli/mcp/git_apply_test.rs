@@ -1010,14 +1010,11 @@ async fn test_a_linked_worktree_commits_from_the_validated_index() {
     .await
     .expect("a linked worktree commit must publish, not fall back or refuse");
     assert_eq!(applied["applied"], true, "{applied}");
-    let tree = isolated_git(&linked_path)
-        .args(["ls-tree", "-r", "--name-only", "HEAD"])
-        .output()
-        .expect("git available");
-    let tree = String::from_utf8_lossy(&tree.stdout).to_string();
-    assert!(
-        tree.contains("f.txt") && tree.contains("in worktree") || tree.contains("f.txt"),
-        "the worktree's reviewed change is committed: {tree}"
+    let blob = git_out(&linked_path, &["show", "HEAD:f.txt"]);
+    assert!(blob.status.success(), "the commit must contain f.txt");
+    assert_eq!(
+        blob.stdout, b"in worktree\n",
+        "the commit must contain the exact reviewed bytes from the linked worktree"
     );
     let _ = isolated_git(main)
         .args([

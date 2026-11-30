@@ -41,7 +41,7 @@ fn isolate(command: &mut Command, home: &Path) {
 
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     replies: Receiver<(Instant, Value)>,
     next_id: u64,
     backlog: Vec<(Instant, Value)>,
@@ -72,7 +72,7 @@ impl Server {
         });
         let mut server = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             replies,
             next_id: 0,
             backlog: Vec::new(),
@@ -87,8 +87,9 @@ impl Server {
     }
 
     fn write(&mut self, message: &Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
     }
 
     fn notify(&mut self, method: &str) {
@@ -135,6 +136,77 @@ impl Drop for Server {
     }
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn test_stdio_holds_project_lock_until_eof() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let run_dir = home.path().join("run");
+    let lock_files = || {
+        std::fs::read_dir(&run_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
+            .collect::<Vec<_>>()
+    };
+
+    let mut server = Server::start(project.path(), home.path());
+    let locks = lock_files();
+    assert_eq!(locks.len(), 1, "lock missing after initialize: {locks:?}");
+    let owner = std::fs::read_to_string(&locks[0]).unwrap();
+    assert_eq!(owner.trim(), server.child.id().to_string());
+    let mut sibling = Server::start(project.path(), home.path());
+    assert_eq!(std::fs::read_to_string(&locks[0]).unwrap(), owner);
+    assert!(sibling.call("ping", json!({})).get("result").is_some());
+    drop(sibling);
+    assert_eq!(std::fs::read_to_string(&locks[0]).unwrap(), owner);
+
+    // Drop the only pipe writer and wait for the stdio server's normal exit,
+    // without a hanging test if EOF handling regresses.
+    drop(server.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+            panic!("MCP server did not exit on EOF");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    assert!(lock_files().is_empty(), "lock remained after clean exit");
+    assert!(!locks[0].with_extension("start").exists());
+}
+
+#[test]
+fn test_stdio_symbol_lookup_renders_call_site() {
+    let (project, home) = indexed_fixture();
+    let mut server = Server::start(project.path(), home.path());
+    let result = server.tool(
+        "leindex_explore",
+        json!({
+            "mode": "symbol_lookup",
+            "symbol": "retry_with_backoff",
+            "include_callers": true
+        }),
+    );
+    let text = text_of(&result);
+    assert!(
+        text.contains("run_retry") && text.contains("src/lib.rs:3"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "retry_with_backoff()"),
+        "{text}"
+    );
+}
+
 fn text_of(result: &Value) -> String {
     result["content"][0]["text"]
         .as_str()
@@ -157,7 +229,10 @@ fn write_project(root: &Path, files: usize) {
     }
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub fn retry_with_backoff() -> u32 { 3 }\n",
+        concat!(
+            "pub fn retry_with_backoff() -> u32 { 3 }\n",
+            "pub fn run_retry() -> u32 {\n    retry_with_backoff()\n}\n",
+        ),
     )
     .unwrap();
 }

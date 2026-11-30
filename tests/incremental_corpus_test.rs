@@ -120,3 +120,36 @@ fn test_cold_incremental_index_refuses_missing_committed_graph() {
     );
     assert_eq!(read_current_generation(&storage), Some(generation));
 }
+
+#[test]
+fn test_cold_index_does_not_treat_sqlite_write_as_source_verification() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("home");
+    let project = fixture.path().join("project");
+    let src = project.join("src");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("keep.rs"), "pub fn anchor_existing() {}\n").unwrap();
+    index(&home, &project, true);
+
+    std::fs::write(src.join("added.rs"), "pub fn anchor_after_scan() {}\n").unwrap();
+    // Opening the SQLite catalog may bump this timestamp without touching the
+    // index. Force the ordering so the regression does not depend on file
+    // timestamp resolution or process scheduling.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(project.join(".leindex/leindex.db"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+
+    index(&home, &project, false);
+    let mut reopened = LeIndex::new(&project).unwrap();
+    reopened.load_from_storage().unwrap();
+    let pdg = reopened.pdg().unwrap();
+    assert!(pdg.find_by_name("anchor_existing").is_some());
+    assert!(
+        pdg.find_by_name("anchor_after_scan").is_some(),
+        "the new source was skipped because the SQLite file looked newer"
+    );
+}

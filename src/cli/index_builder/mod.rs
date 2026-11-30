@@ -27,6 +27,7 @@ pub(crate) mod hybrid;
 mod merge;
 
 pub(crate) use merge::{merge_pdgs, normalize_external_nodes, remove_file_from_pdg};
+mod fingerprint;
 mod tfidf;
 
 // Fragment chunking (Tier-2 sub-symbol + Tier-3 orphan). `pub(crate)` so

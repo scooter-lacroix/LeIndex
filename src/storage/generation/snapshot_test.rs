@@ -114,6 +114,39 @@ fn publish_generation(
 // ===========================================================================
 
 #[test]
+fn test_pdg_projection_pins_the_generation_without_decoding_the_catalog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = dir.path().join(".leindex");
+    std::fs::create_dir_all(&storage).unwrap();
+    let catalog_path = storage.join("leindex.db");
+    write_catalog(&catalog_path);
+    let manifest = publish_generation(&storage, &catalog_path, 1);
+    let pdg_hash = manifest.layers[&LayerKind::Pdg];
+    let cas = CasStore::open(storage.join("cas")).unwrap();
+    let db_path = cas.blob_path(&manifest.layers[&LayerKind::Db]);
+    // The lease still requires every manifest blob to exist. A present but
+    // invalid CAS blob distinguishes pinning a layer from opening its payload.
+    std::fs::write(db_path, b"invalid CAS blob").unwrap();
+
+    assert!(matches!(
+        GenerationSnapshot::open(&storage),
+        Err(super::SnapshotError::Cas(
+            crate::storage::cas::CasError::BadBlob(_)
+        ))
+    ));
+    let nodes = super::with_current_pdg(&storage, |reader| {
+        let pinned = CasStore::open(storage.join("cas")).unwrap();
+        assert_eq!(pinned.refcount(&pdg_hash), 1);
+        reader.num_nodes()
+    })
+    .unwrap()
+    .unwrap();
+    assert!(nodes > 0);
+    let released = CasStore::open(storage.join("cas")).unwrap();
+    assert_eq!(released.refcount(&pdg_hash), 0);
+}
+
+#[test]
 fn snapshot_opens_leased_generation_and_mmaps_layers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = dir.path().join(".leindex");
@@ -235,4 +268,44 @@ fn snapshot_readers_mmap_the_cas_blob_frame_in_place() {
         crate::storage::generation::reader::PDG_MAGIC,
         "blob file carries the pdg payload"
     );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_hydration_releases_mappings_but_keeps_generation_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join(".leindex");
+    std::fs::create_dir(&storage).unwrap();
+    let catalog = storage.join("leindex.db");
+    write_catalog(&catalog);
+    let manifest = publish_generation(&storage, &catalog, 1);
+
+    let graph = GenerationSnapshot::open_for_hydration(&storage, false).unwrap();
+    assert!(graph.pdg().is_some());
+    assert!(graph.neural().is_none());
+    assert!(graph.tfidf().is_none());
+    assert!(graph.symbols().is_none());
+    drop(graph);
+
+    let mut search = GenerationSnapshot::open_for_hydration(&storage, true).unwrap();
+    assert!(search.pdg().is_some());
+    assert!(search.neural().is_some());
+    assert!(search.tfidf().is_some());
+    assert!(search.symbols().is_none());
+    search.release_vector_layers();
+    search.release_pdg_layer();
+    assert!(search.pdg().is_none());
+    assert!(search.neural().is_none());
+    assert!(search.tfidf().is_none());
+    assert!(search.db_path().is_file());
+    let pinned = CasStore::open(storage.join("cas")).unwrap();
+    for hash in manifest.layer_hashes() {
+        assert_eq!(pinned.refcount(&hash), 1);
+    }
+
+    drop(search);
+    let released = CasStore::open(storage.join("cas")).unwrap();
+    for hash in manifest.layer_hashes() {
+        assert_eq!(released.refcount(&hash), 0);
+    }
 }

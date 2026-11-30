@@ -16,14 +16,16 @@
 //! - `Fragments` is the `LIDX-FRG1` bundle of the four fragment artifacts.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
-use crate::search::search::SearchSnapshot;
+use crate::search::search::{DEFAULT_EMBEDDING_DIMENSION, SearchSnapshot};
+use crate::search::vector::{MmapError, write_mmap_embedding_rows};
 use crate::storage::generation::migrate::{FRAGMENT_BUNDLE_FILES, decode_fragment_bundle};
-use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader};
+use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader, TfidfReader};
 
 /// Written last: its presence means the materialization completed.
 const COMPLETION_MARKER: &str = "search_snapshot.bin";
@@ -86,37 +88,70 @@ fn write_tfidf_matrix(
     dir: &Path,
 ) -> Result<()> {
     let tfidf = snapshot.tfidf().context("generation has no Tfidf layer")?;
+    let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
+    write_sparse_tfidf_matrix(tfidf, ids, node_ids, &dir.join("embeddings.bin"))
+}
+
+fn write_sparse_tfidf_matrix<'a>(
+    tfidf: &TfidfReader,
+    ids: impl ExactSizeIterator<Item = &'a str> + Clone,
+    node_ids: &[String],
+    path: &Path,
+) -> Result<()> {
     let dimension = tfidf.num_terms();
-    if dimension == 0 {
-        bail!("Tfidf layer is empty; nothing to densify");
+    if dimension != DEFAULT_EMBEDDING_DIMENSION {
+        bail!("Tfidf layer has dimension {dimension}, expected {DEFAULT_EMBEDDING_DIMENSION}");
     }
-    let doc_of: HashMap<&str, u32> = node_ids
+    let doc_of: HashMap<&str, usize> = node_ids
         .iter()
         .enumerate()
-        .map(|(doc, id)| (id.as_str(), doc as u32))
+        .map(|(doc, id)| (id.as_str(), doc))
         .collect();
-
-    let mut dense: HashMap<u32, Vec<f32>> = HashMap::new();
-    for entry in tfidf.entries() {
-        let term = entry.term_id as usize;
-        if term >= dimension {
-            bail!("Tfidf term {term} outside dimension {dimension}");
+    let ranges = tfidf_doc_ranges(tfidf, node_ids.len())?;
+    let mut row_ids = ids.clone();
+    let matrix_dimension = if ids.len() == 0 { 0 } else { dimension };
+    write_mmap_embedding_rows(path, ids, matrix_dimension, None, |_, row| {
+        let id = row_ids
+            .next()
+            .expect("row count comes from the ID iterator");
+        let doc = doc_of.get(id).ok_or_else(|| {
+            MmapError::Corrupt(format!("snapshot node {id} is not in the Pdg layer"))
+        })?;
+        let range = ranges[*doc].clone();
+        row.fill(0.0);
+        for entry in tfidf.entries().skip(range.start).take(range.len()) {
+            row[entry.term_id as usize] = entry.value;
         }
-        dense
-            .entry(entry.doc_id)
-            .or_insert_with(|| vec![0.0; dimension])[term] = entry.value;
-    }
+        Ok(())
+    })
+    .context("write Tfidf matrix")
+}
 
-    let mut rows = Vec::with_capacity(parsed.nodes.len());
-    for node in &parsed.nodes {
-        let doc = doc_of
-            .get(node.node_id.as_str())
-            .with_context(|| format!("snapshot node {} is not in the Pdg layer", node.node_id))?;
-        let row = dense.remove(doc).unwrap_or_else(|| vec![0.0; dimension]);
-        rows.push((node.node_id.clone(), row));
+/// Index the sorted sparse rows without copying their values. Empty documents
+/// get an empty range, including PDG nodes beyond the last sparse document.
+fn tfidf_doc_ranges(tfidf: &TfidfReader, nodes: usize) -> Result<Vec<Range<usize>>> {
+    if tfidf.num_docs() > nodes {
+        bail!("Tfidf layer references more documents than the Pdg layer");
     }
-    crate::search::vector::write_mmap_embeddings(&dir.join("embeddings.bin"), &rows)
-        .map_err(|error| anyhow::anyhow!("write Tfidf matrix: {error}"))
+    let mut ranges = vec![0..0; nodes];
+    let mut previous = None;
+    for (index, entry) in tfidf.entries().enumerate() {
+        let doc = entry.doc_id as usize;
+        let term = entry.term_id as usize;
+        if doc >= tfidf.num_docs() || term >= tfidf.num_terms() {
+            bail!("Tfidf entry ({doc}, {term}) is outside the declared matrix");
+        }
+        if previous.is_some_and(|prev| prev >= (doc, term)) {
+            bail!("Tfidf entries must be strictly ordered by document and term");
+        }
+        let range = &mut ranges[doc];
+        if range.start == range.end {
+            range.start = index;
+        }
+        range.end = index + 1;
+        previous = Some((doc, term));
+    }
+    Ok(ranges)
 }
 
 /// Rebuild `neural_embeddings.bin` from the Neural layer. A layer with no
@@ -141,7 +176,7 @@ fn write_neural_matrix(
         tracing::warn!("Neural layer is not F32; semantic retrieval disabled for this hydration");
         return Ok(());
     }
-    let mut rows = Vec::with_capacity(neural.count());
+    let mut ids = Vec::with_capacity(neural.count());
     for row in 0..neural.count() {
         let Some(node) = neural.node_id(row) else {
             tracing::warn!("Neural layer has no node-id table; semantic retrieval disabled");
@@ -150,14 +185,19 @@ fn write_neural_matrix(
         let id = node_ids
             .get(node as usize)
             .with_context(|| format!("Neural row {row} references unknown node {node}"))?;
-        rows.push((id.clone(), neural.vector(row).as_f32_slice().to_vec()));
+        ids.push(id.as_str());
     }
-    crate::search::vector::write_mmap_embeddings_with_identity(
+    write_mmap_embedding_rows(
         &dir.join("neural_embeddings.bin"),
-        &rows,
+        ids.into_iter(),
+        if neural.count() == 0 { 0 } else { neural.dim() },
         neural.identity(),
+        |index, row| {
+            row.copy_from_slice(neural.vector(index).as_f32_slice());
+            Ok(())
+        },
     )
-    .map_err(|error| anyhow::anyhow!("write Neural matrix: {error}"))
+    .context("write Neural matrix")
 }
 
 /// Unpack the Fragments bundle. Entry names are checked against the closed
@@ -175,3 +215,7 @@ fn write_fragment_files(snapshot: &GenerationSnapshot, dir: &Path) -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "layer_artifacts_test.rs"]
+mod tests;

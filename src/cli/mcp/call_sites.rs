@@ -108,17 +108,23 @@ impl SourceCache {
                 true => std::path::PathBuf::from(node.file_path.as_ref()),
                 false => root.join(node.file_path.as_ref()),
             };
-            let text = std::fs::read_to_string(resolved).ok()?;
-            let ext = grammar_extension(&language)?;
-            let id = crate::parse::grammar::LanguageId::from_extension(ext)?;
-            let grammar = id.from_cache().ok()?;
-            let mut parser = tree_sitter::Parser::new();
-            parser.set_language(&grammar).ok()?;
-            let tree = parser.parse(&text, None);
-            Some(Arc::new(FileSource { text, tree }))
+            load_file_source(&resolved, &language).map(Arc::new)
         });
         entry.as_ref().cloned()
     }
+}
+
+/// Read and parse one file. Project-wide scans consume it immediately, while
+/// caller lookup caches it only when a response can reuse the same AST.
+pub(crate) fn load_file_source(path: &std::path::Path, language: &str) -> Option<FileSource> {
+    let ext = grammar_extension(language)?;
+    let id = crate::parse::grammar::LanguageId::from_extension(ext)?;
+    let grammar = id.from_cache().ok()?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&grammar).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let tree = parser.parse(&text, None);
+    Some(FileSource { text, tree })
 }
 
 /// Tree-sitter extension for a PDG `language` value.
@@ -385,13 +391,14 @@ pub(crate) fn find_call_in_fn(
     language: &str,
     callee: &str,
 ) -> Option<CallSite> {
+    // Persisted graph nodes use display names such as "Rust"; unit callers
+    // also use lowercase names/extensions. Use the same normalization as the
+    // parser rather than assuming the graph's spelling.
+    let language = grammar_extension(language)?;
     let kinds = call_kinds(language);
-    if kinds.is_empty() {
-        return None;
-    }
     let skip = nested_item_kinds(language);
     let callee_last = callee_last_segment(callee);
-    let is_rust = language.starts_with("rust");
+    let is_rust = language == "rs";
 
     let mut stack = vec![fn_node];
     let mut first_hit: Option<(usize, usize)> = None;

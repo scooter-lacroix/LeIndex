@@ -755,6 +755,31 @@ impl SearchEngine {
             .collect()
     }
 
+    /// Whether any layer can use a neural query vector. A configured
+    /// provider is not a retrieval capability when the selected generation
+    /// has no admissible vectors.
+    #[cfg(feature = "cli")]
+    pub(crate) fn has_searchable_neural_vectors(&self) -> bool {
+        self.neural_vector_index
+            .as_ref()
+            .is_some_and(|index| !index.is_empty())
+            || self
+                .neural_tier_indices
+                .iter()
+                .any(|index| !index.is_empty())
+            || (self.fragment_index_enabled
+                && !self.fragment_refs.is_empty()
+                && self
+                    .fragment_vector_index
+                    .as_ref()
+                    .is_some_and(|index| !index.is_empty()))
+            || self.nodes.iter().any(|node| {
+                node.neural_embedding
+                    .as_ref()
+                    .is_some_and(|row| !row.is_empty())
+            })
+    }
+
     /// Check if the index is empty
     ///
     /// # Returns

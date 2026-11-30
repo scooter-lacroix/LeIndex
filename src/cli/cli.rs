@@ -690,24 +690,26 @@ async fn cmd_search_impl(
     }
 
     // Convert results to JSON value for formatter
-    let results_json: Vec<Value> = results
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "rank": r.rank,
-                "symbol": r.symbol_name,
-                "file_path": r.file_path,
-                "node_id": r.node_id,
-                "score": r.score.overall,
-                "tfidf_score": r.score.tfidf,
-                "neural_score": r.score.neural,
-                "text_score": r.score.text_match,
-                "structural_score": r.score.structural,
-                "context": r.context,
-                "language": r.language,
+    let results_json = Value::Array(
+        results
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "rank": r.rank,
+                    "symbol": r.symbol_name,
+                    "file_path": r.file_path,
+                    "node_id": r.node_id,
+                    "score": r.score.overall,
+                    "tfidf_score": r.score.tfidf,
+                    "neural_score": r.score.neural,
+                    "text_score": r.score.text_match,
+                    "structural_score": r.score.structural,
+                    "context": r.context,
+                    "language": r.language,
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
 
     // Use the unified CLI renderer so the search output matches the
     // shape of `leindex tools run leindex.search`.
@@ -715,7 +717,7 @@ async fn cmd_search_impl(
         "{}",
         render_tool_output(
             "leindex.search",
-            &serde_json::json!(results_json),
+            &results_json,
             &serde_json::json!({ "query": &query }),
         )
     );

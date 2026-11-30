@@ -856,18 +856,22 @@ pub enum MmapError {
     Mmap(String),
 }
 
-fn build_id_tables(embeddings: &[(String, Vec<f32>)]) -> (Vec<u8>, Vec<u64>, Vec<u32>) {
+fn build_id_tables(
+    ids: impl ExactSizeIterator<Item = impl AsRef<str>>,
+) -> Result<(Vec<u8>, Vec<u64>, Vec<u32>), MmapError> {
     let mut id_bytes = Vec::new();
-    let mut id_offsets: Vec<u64> = Vec::with_capacity(embeddings.len());
-    let mut id_lengths: Vec<u32> = Vec::with_capacity(embeddings.len());
+    let mut id_offsets = Vec::with_capacity(ids.len());
+    let mut id_lengths = Vec::with_capacity(ids.len());
 
-    for (id, _) in embeddings {
+    for id in ids {
+        let id = id.as_ref();
         id_offsets.push(id_bytes.len() as u64);
-        let id_bytes_len = id.len() as u32;
-        id_lengths.push(id_bytes_len);
+        id_lengths.push(u32::try_from(id.len()).map_err(|_| {
+            MmapError::Corrupt("embedding node ID byte length exceeds u32::MAX".into())
+        })?);
         id_bytes.extend_from_slice(id.as_bytes());
     }
-    (id_bytes, id_offsets, id_lengths)
+    Ok((id_bytes, id_offsets, id_lengths))
 }
 
 fn write_id_tables<W: std::io::Write>(
@@ -887,22 +891,6 @@ fn write_id_tables<W: std::io::Write>(
         table_buf.extend_from_slice(&len.to_le_bytes());
     }
     writer.write_all(&table_buf)
-}
-
-fn write_matrix_rows<W: std::io::Write>(
-    writer: &mut W,
-    embeddings: &[(String, Vec<f32>)],
-    dim: usize,
-) -> std::io::Result<()> {
-    let mut row_buf = Vec::with_capacity(dim.saturating_mul(4));
-    for (_, embedding) in embeddings {
-        row_buf.clear();
-        for val in embedding.iter().take(dim) {
-            row_buf.extend_from_slice(&val.to_le_bytes());
-        }
-        writer.write_all(&row_buf)?;
-    }
-    Ok(())
 }
 
 /// Publish the mmap artifact at `path` through a uniquely named sibling
@@ -928,8 +916,10 @@ fn write_atomic(
     let staging = staging_path(path)?;
 
     let result = (|| -> Result<(), MmapError> {
+        // Large enough to coalesce rows without reserving a megabyte per
+        // concurrently restored matrix (search, neural, or fragments).
         let mut writer =
-            std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(&staging)?);
+            std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&staging)?);
         fill(&mut writer)?;
         writer.flush()?;
         // Page cache is not durability: sync the staging file before it takes
@@ -1083,50 +1073,66 @@ pub fn write_mmap_embeddings_with_identity(
     embeddings: &[(String, Vec<f32>)],
     identity: Option<&str>,
 ) -> Result<(), MmapError> {
+    let dimension = embeddings.first().map_or(0, |(_, vector)| vector.len());
+    write_mmap_embedding_rows(
+        path,
+        embeddings.iter().map(|(id, _)| id.as_str()),
+        dimension,
+        identity,
+        |index, row| {
+            let (id, embedding) = &embeddings[index];
+            if embedding.len() != row.len() {
+                return Err(MmapError::Corrupt(format!(
+                    "embedding for {id:?} has dimension {}, expected {}",
+                    embedding.len(),
+                    row.len()
+                )));
+            }
+            row.copy_from_slice(embedding);
+            Ok(())
+        },
+    )
+}
+
+/// Write a complete LIEE matrix with a single reusable dense row. The row
+/// source must fill every element; IDs and rows follow the same ordinal order.
+pub(crate) fn write_mmap_embedding_rows(
+    path: &Path,
+    ids: impl ExactSizeIterator<Item = impl AsRef<str>>,
+    dimension: usize,
+    identity: Option<&str>,
+    mut fill_row: impl FnMut(usize, &mut [f32]) -> Result<(), MmapError>,
+) -> Result<(), MmapError> {
     let identity_len = identity.map(identity_len_u32).transpose()?;
-    let node_count = embeddings.len() as u32;
-    let dimension = if embeddings.is_empty() {
-        0u32
-    } else {
-        embeddings[0].1.len() as u32
+    let node_count = u32::try_from(ids.len())
+        .map_err(|_| MmapError::Corrupt("embedding row count exceeds u32::MAX".into()))?;
+    let dim = u32::try_from(dimension)
+        .map_err(|_| MmapError::Corrupt("embedding dimension exceeds u32::MAX".into()))?;
+    checked_embedding_matrix_size(node_count, dim)?;
+    let (id_bytes, id_offsets, id_lengths) = build_id_tables(ids)?;
+    let ids_end = MmapHeader::SIZE + id_offsets.len() * 12 + id_bytes.len();
+    let padding = (4 - ids_end % 4) % 4;
+    let header = MmapHeader {
+        magic: MMAP_MAGIC,
+        version: MMAP_VERSION,
+        node_count,
+        dimension: dim,
     };
 
-    let (id_bytes, id_offsets, id_lengths) = build_id_tables(embeddings);
-
-    // Compute section sizes.
-    let header_size = MmapHeader::SIZE;
-    let offsets_table_size = embeddings.len() * 8;
-    let lengths_table_size = embeddings.len() * 4;
-    let ids_end = header_size + offsets_table_size + lengths_table_size + id_bytes.len();
-    let embedding_matrix_offset = (ids_end + 3) & !3; // align to 4 bytes
-    let padding_len = embedding_matrix_offset - ids_end;
-
-    // Stream the file through a BufWriter instead of materializing the whole
-    // output as one heap buffer: the neural matrix alone is ~43 MB and the
-    // previous `vec![0u8; total_size]` doubled the transient footprint of
-    // every persist (RAM-spike trim). The byte layout is unchanged.
     write_atomic(path, |writer| {
-        write_header_and_ids(
-            writer,
-            MmapHeader {
-                magic: MMAP_MAGIC,
-                version: MMAP_VERSION,
-                node_count,
-                dimension,
-            },
-            &id_offsets,
-            &id_lengths,
-        )?;
-
-        // ID strings + alignment padding
+        write_header_and_ids(writer, header, &id_offsets, &id_lengths)?;
         writer.write_all(&id_bytes)?;
-        if padding_len > 0 {
-            writer.write_all(&vec![0u8; padding_len])?;
+        writer.write_all(&[0; 3][..padding])?;
+        let mut row = vec![0.0; dimension];
+        let mut bytes = Vec::with_capacity(dimension * 4);
+        for index in 0..node_count as usize {
+            fill_row(index, &mut row)?;
+            bytes.clear();
+            for value in &row {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            writer.write_all(&bytes)?;
         }
-
-        // Embedding matrix — one row (dim × 4 bytes) at a time.
-        write_matrix_rows(writer, embeddings, dimension as usize)?;
-
         if let (Some(identity), Some(identity_len)) = (identity, identity_len) {
             writer.write_all(&identity_len.to_le_bytes())?;
             writer.write_all(identity.as_bytes())?;

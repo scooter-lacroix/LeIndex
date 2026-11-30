@@ -899,7 +899,7 @@ async fn mutation_plan(op: &Op, root: &Path, args: &Value) -> Result<Value, Json
     // Issued through the SAME function the executor validates with: the plan's
     // token must be the apply's token, or every token-only operation is
     // unreachable (the plan reports a token the executor can never accept).
-    let token = super::git_apply::token_now(root, op.name, &argv)?;
+    let token = super::git_apply::token_now_async(root, op.name, &argv).await?;
     let warnings = argument_warnings(op, args)?;
     let root_buf = root.to_path_buf();
     let probe_args = args.clone();
@@ -1161,11 +1161,10 @@ fn reset_argv(args: &Value, target: String) -> Result<Vec<String>, JsonRpcError>
         // and `-x` would delete IGNORED files (a local `.env`, say) that
         // neither documented form touches.
         return match target.as_str() {
-            "-d" | "-fd" => Ok(vec![
-                "clean".to_string(),
-                target.to_string(),
-                "-f".to_string(),
-            ]),
+            // Git interprets a second -f as permission to remove nested
+            // repositories. Both public aliases mean directory cleaning with
+            // exactly one force flag; a token never authorizes a second.
+            "-d" | "-fd" => Ok(vec!["clean".into(), "-d".into(), "-f".into()]),
             other => Err(JsonRpcError::invalid_params_with_suggestion(
                 format!(
                     "'{other}' is not a supported clean target: clean:true accepts \

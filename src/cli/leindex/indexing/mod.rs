@@ -1653,13 +1653,16 @@ impl LeIndex {
         if !manifest_path.exists() {
             return Ok(false);
         }
-        let snapshot = crate::storage::generation::GenerationSnapshot::open(&storage_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open generation snapshot at {}",
-                    storage_path.display()
-                )
-            })?;
+        let mut snapshot = crate::storage::generation::GenerationSnapshot::open_for_hydration(
+            &storage_path,
+            !pdg_only,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open generation snapshot at {}",
+                storage_path.display()
+            )
+        })?;
         let generation_db = crate::storage::schema::Storage::open_readonly(snapshot.db_path())?;
         // Artifact path points at the snapshot's temp dir. The Search /
         // Embedder / Tfidf / Neural / Fragments layers are materialized there
@@ -1671,6 +1674,7 @@ impl LeIndex {
         if !pdg_only && let Err(error) = layer_artifacts::materialize_search_artifacts(&snapshot) {
             warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
         }
+        snapshot.release_vector_layers();
         let artifact_path = snapshot
             .db_path()
             .parent()
@@ -1694,6 +1698,7 @@ impl LeIndex {
                         None
                     }
                 });
+        snapshot.release_pdg_layer();
         self.load_from_storage_inner_at(
             pdg_only,
             Some(&generation_db),

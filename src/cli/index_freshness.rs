@@ -44,6 +44,39 @@ pub(crate) fn save_health(storage_path: &Path, health: &IndexHealth) -> Result<(
     Ok(())
 }
 
+/// Record a completed no-op scan without modifying the SQLite file. Opening
+/// or migrating a database can write to it without indexing any source, so
+/// its filesystem timestamp is not a trustworthy verification watermark.
+pub(super) fn record_verified_scan(
+    storage: &Path,
+    scanned_at: std::time::SystemTime,
+) -> Result<()> {
+    let marker = tempfile::NamedTempFile::new_in(storage)?;
+    marker.as_file().set_modified(scanned_at)?;
+    marker.persist(storage.join("verified-scan"))?;
+    Ok(())
+}
+
+fn verification_time(
+    storage: &Path,
+    health: Option<&IndexHealth>,
+) -> std::io::Result<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let indexed = health
+        .and_then(|health| health.indexed_at_unix_ms)
+        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)));
+    let scanned = std::fs::metadata(storage.join("verified-scan"))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    match indexed.max(scanned) {
+        Some(time) => Ok(time),
+        // Compatibility with pre-health stores. Newly indexed repositories
+        // always get an explicit successful-generation timestamp.
+        None => std::fs::metadata(storage.join("leindex.db"))?.modified(),
+    }
+}
+
 const MAX_FAST_INDEXED_FILE_STATS: usize = 10_000;
 
 fn should_skip_fast_file_stat_scan(indexed_file_count: usize) -> bool {
@@ -101,12 +134,8 @@ pub(crate) fn check_manifest_stale(
     ctx: &FreshnessContext<'_>,
     scan_fn: impl Fn() -> Result<ProjectFileScan>,
 ) -> bool {
-    let db_time = match ctx
-        .storage_path
-        .join("leindex.db")
-        .metadata()
-        .and_then(|m| m.modified())
-    {
+    let health = load_health(ctx.storage_path);
+    let verified_at = match verification_time(ctx.storage_path, health.as_ref()) {
         Ok(t) => t,
         Err(_) => return true,
     };
@@ -133,7 +162,7 @@ pub(crate) fn check_manifest_stale(
         match std::fs::metadata(manifest_path) {
             Ok(metadata) => {
                 if let Ok(modified) = metadata.modified()
-                    && modified > db_time
+                    && modified >= verified_at
                 {
                     return true;
                 }
@@ -179,8 +208,10 @@ pub(crate) fn is_stale_fast(
     // index gate agrees with `cmd_diagnostics` (cli.rs) and triggers a
     // re-index on real tree changes. This fn is TTL-amortized by the registry
     // stale_cache, so the single `git rev-parse` is acceptable.
-    if let Some(health) = load_health(ctx.storage_path)
-        && let Some(indexed) = health.tree_oid.as_deref()
+    let health = load_health(ctx.storage_path);
+    if let Some(indexed) = health
+        .as_ref()
+        .and_then(|health| health.tree_oid.as_deref())
     {
         match crate::cli::git::tree_oid(ctx.project_path) {
             Ok(Some(current)) => {
@@ -204,12 +235,7 @@ pub(crate) fn is_stale_fast(
         }
     }
 
-    let db_time = match ctx
-        .storage_path
-        .join("leindex.db")
-        .metadata()
-        .and_then(|m| m.modified())
-    {
+    let verified_at = match verification_time(ctx.storage_path, health.as_ref()) {
         Ok(time) => time,
         Err(_) => return true,
     };
@@ -225,9 +251,9 @@ pub(crate) fn is_stale_fast(
     let scan = ctx.project_scan.or(cached_scan.as_ref());
 
     scan.is_some_and(|scan| scan.source_paths.len() != indexed_files.len())
-        || source_directories_are_stale(ctx, scan, &indexed_files, db_time)
-        || indexed_files_are_stale(ctx, &indexed_files, db_time)
-        || manifests_are_stale(ctx, ctx.project_scan, scan, db_time)
+        || source_directories_are_stale(ctx, scan, &indexed_files, verified_at)
+        || indexed_files_are_stale(ctx, &indexed_files, verified_at)
+        || manifests_are_stale(ctx, ctx.project_scan, scan, verified_at)
 }
 
 fn load_cached_or_scan(
@@ -254,7 +280,7 @@ fn source_directories_are_stale(
     ctx: &FreshnessContext<'_>,
     scan: Option<&ProjectFileScan>,
     indexed_files: &HashMap<String, String>,
-    db_time: std::time::SystemTime,
+    verified_at: std::time::SystemTime,
 ) -> bool {
     let source_dirs = scan.map_or_else(
         || {
@@ -271,7 +297,9 @@ fn source_directories_are_stale(
             ctx.project_path.join(dir)
         };
         match std::fs::metadata(full_path) {
-            Ok(metadata) => metadata.modified().is_ok_and(|modified| modified > db_time),
+            Ok(metadata) => metadata
+                .modified()
+                .is_ok_and(|modified| modified >= verified_at),
             Err(_) => true,
         }
     })
@@ -280,7 +308,7 @@ fn source_directories_are_stale(
 fn indexed_files_are_stale(
     ctx: &FreshnessContext<'_>,
     indexed_files: &HashMap<String, String>,
-    db_time: std::time::SystemTime,
+    verified_at: std::time::SystemTime,
 ) -> bool {
     // Skip the expensive per-file stat scan for large projects (10,000+ files).
     // Return false (inconclusive) to defer to the authoritative hash-based
@@ -297,7 +325,7 @@ fn indexed_files_are_stale(
         match std::fs::metadata(ctx.project_path.join(indexed_path)) {
             Ok(metadata) => metadata
                 .modified()
-                .map_or(true, |modified| modified >= db_time),
+                .map_or(true, |modified| modified >= verified_at),
             Err(_) => true,
         }
     })
@@ -307,7 +335,7 @@ fn manifests_are_stale(
     ctx: &FreshnessContext<'_>,
     direct_scan: Option<&ProjectFileScan>,
     scan: Option<&ProjectFileScan>,
-    db_time: std::time::SystemTime,
+    verified_at: std::time::SystemTime,
 ) -> bool {
     let manifest_paths = scan.map_or_else(Vec::new, |scan| scan.manifest_paths.clone());
     let already_listed = match direct_scan {
@@ -329,7 +357,9 @@ fn manifests_are_stale(
                 ctx.project_path.join(manifest_path)
             };
             match std::fs::metadata(&resolved) {
-                Ok(metadata) => metadata.modified().is_ok_and(|modified| modified > db_time),
+                Ok(metadata) => metadata
+                    .modified()
+                    .is_ok_and(|modified| modified >= verified_at),
                 Err(_) => true,
             }
         })
@@ -951,6 +981,31 @@ mod tests {
             fallback_set.contains(&canon),
             "fallback must still resolve the manifest to its canonical form"
         );
+    }
+
+    #[test]
+    fn test_verified_scan_watermark_is_independent_of_sqlite_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::fs::File::create(dir.path().join("leindex.db")).unwrap();
+        let indexed = UNIX_EPOCH + Duration::from_secs(1000);
+        let scanned = indexed + Duration::from_secs(1);
+        let opened_later = scanned + Duration::from_secs(1);
+        db.set_modified(opened_later).unwrap();
+        let health = IndexHealth {
+            indexed_at_unix_ms: Some(1_000_000),
+            ..IndexHealth::default()
+        };
+        assert_eq!(
+            verification_time(dir.path(), Some(&health)).unwrap(),
+            indexed
+        );
+        record_verified_scan(dir.path(), scanned).unwrap();
+        assert_eq!(
+            verification_time(dir.path(), Some(&health)).unwrap(),
+            scanned
+        );
+        assert_eq!(db.metadata().unwrap().modified().unwrap(), opened_later);
     }
 
     #[test]

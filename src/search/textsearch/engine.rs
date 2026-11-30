@@ -113,30 +113,41 @@ fn looks_binary(data: &[u8]) -> bool {
 pub fn build_index(
     root: &Path,
     out: &Path,
-    symbols: HashMap<String, Vec<SymbolSpan>>,
+    mut symbols: HashMap<String, Vec<SymbolSpan>>,
 ) -> io::Result<BuildStats> {
     let started = Instant::now();
     let rels = list_files(root, MAX_INDEX_FILES, None);
     let has_symbols = !symbols.is_empty();
-    let symbols = Arc::new(symbols);
+    // This is a build input, not a read cache. Hand each per-file symbol
+    // vector to its worker rather than retaining the map and cloning the
+    // entire symbol payload while the index is assembled.
+    let tasks: Vec<_> = rels
+        .into_iter()
+        .map(|rel| {
+            let spans = symbols.remove(&rel).unwrap_or_default();
+            (rel, spans)
+        })
+        .collect();
+    drop(symbols);
     let inputs: Vec<Option<FileInput>> = pool().install(|| {
-        rels.par_iter()
-            .map_init(Extractor::new, |extractor, rel| {
-                let path = root.join(rel);
+        tasks
+            .into_par_iter()
+            .map_init(Extractor::new, |extractor, (rel, spans)| {
+                let path = root.join(&rel);
                 let meta = std::fs::metadata(&path).ok()?;
                 if !meta.is_file() {
                     return None;
                 }
                 let ident = identity(&path, &meta);
                 let mut input = FileInput {
-                    rel_path: rel.clone(),
+                    rel_path: rel,
                     size: ident.size,
                     mtime_ns: ident.mtime_ns,
                     ctime_ns: ident.ctime_ns,
                     ino: ident.ino,
                     flags: 0,
                     trigrams: Vec::new(),
-                    symbols: symbols.get(rel).cloned().unwrap_or_default(),
+                    symbols: spans,
                 };
                 if ident.size > MAX_INDEXED_FILE_BYTES {
                     input.flags = FLAG_ALWAYS_SCAN;

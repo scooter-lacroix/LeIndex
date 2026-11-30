@@ -377,12 +377,9 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
     LeIndexConfig::load_cached();
     let dir = tempfile::tempdir().expect("tempdir");
     write_fixture_project(dir.path());
-    // Keep this equivalence fixture TF-IDF-only while fresh installs enable
-    // neural search. RemoteEmbeddings must also be pinned: it is default-ON,
-    // and on hosts where an embeddinggemma route resolves (config or preset
-    // default) the layer-restored engine carries a live remote embedder while
-    // the graph rebuild stays TF-IDF — scores then diverge for environment
-    // reasons that have nothing to do with layer hydration.
+    // Publish a TF-IDF-only generation, then restore it with the normal
+    // remote preset enabled. A configured endpoint cannot change scores or
+    // receive queries until there are persisted vectors it can score.
     set_flag_override_for_test(FeatureFlag::NeuralSearch, false);
     set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, false);
     index_project_fixture(dir.path());
@@ -400,7 +397,25 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
     );
 
     set_flag_override_for_test(FeatureFlag::GenerationReaders, true);
+    set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, true);
+    set_flag_override_for_test(FeatureFlag::NeuralSearch, true);
+    #[cfg(feature = "remote-embeddings")]
+    assert!(
+        LeIndexConfig::load_cached()
+            .indexing
+            .embeddings
+            .resolved_remote()
+            .is_some(),
+        "the remote route must be available for this regression to exercise it"
+    );
     let mut from_layers = hydrate_generation_instance(dir.path());
+    assert!(
+        from_layers
+            .embedder
+            .as_ref()
+            .is_some_and(|embedder| !embedder.has_neural()),
+        "restoring a TF-IDF-only generation must not create the remote client"
+    );
     assert!(
         from_layers.search_engine().is_mmap_backed(),
         "search must be restored from the generation layers, not rebuilt"

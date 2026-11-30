@@ -583,40 +583,6 @@ fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-/// Parseable first-party source files under `root`, sorted for deterministic
-/// order, capped at `limit`. Hidden and vendored/build directories are
-/// skipped.
-fn source_files(root: &std::path::Path, limit: usize) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if files.len() >= limit {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if files.len() >= limit {
-                break;
-            }
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if path.is_dir() {
-                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
-                    continue;
-                }
-                stack.push(path);
-            } else if language_for_path(&path).is_some() {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 /// Scan every parseable first-party source under the project for `query`'s
 /// usage sites. Files are parsed once through the shared cache; results are
 /// in deterministic (path, line) order. The third element is `true` when the
@@ -624,36 +590,57 @@ fn source_files(root: &std::path::Path, limit: usize) -> Vec<std::path::PathBuf>
 pub(crate) fn sites_in_project(
     project_root: &std::path::Path,
     query: &UsageQuery,
+    time_exhausted: impl Fn() -> bool,
 ) -> (Vec<ProjectSite>, usize, bool) {
-    let mut cache = crate::cli::mcp::call_sites::SourceCache::new(project_root);
-    let mut sites: Vec<ProjectSite> = Vec::new();
-    let mut scanned = 0usize;
-    let mut more = false;
-    for path in source_files(project_root, MAX_USAGE_FILES) {
-        let Some(language) = language_for_path(&path) else {
+    let files = walkdir::WalkDir::new(project_root)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !entry.file_type().is_dir()
+                || (!name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()))
+        });
+    let mut sites = Vec::new();
+    let mut candidates = 0;
+    let mut scanned = 0;
+    let mut incomplete = false;
+    for entry in files {
+        if time_exhausted() {
+            return (sites, scanned, true);
+        }
+        let Ok(entry) = entry else {
+            incomplete = true;
             continue;
         };
-        let Some(path_text) = path.to_str() else {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(language) = language_for_path(path) else {
             continue;
         };
-        // A file-summary node is only a cache key here: `file_source` uses its
-        // path and language to read + parse, nothing else.
-        let summary = crate::graph::pdg::Node::new_file_summary(path_text, language);
-        let Some(source) = cache.file_source(&summary) else {
+        if candidates == MAX_USAGE_FILES {
+            return (sites, scanned, true);
+        }
+        candidates += 1;
+        let Some(source) = crate::cli::mcp::call_sites::load_file_source(path, language) else {
+            incomplete = true;
             continue;
         };
         let Some(tree) = source.tree.as_ref() else {
+            incomplete = true;
             continue;
         };
         scanned += 1;
         let rel = path
             .strip_prefix(project_root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.display().to_string());
+            .unwrap_or(path)
+            .display()
+            .to_string();
         for site in collect_sites(tree.root_node(), &source.text, language, query) {
             if sites.len() >= MAX_USAGE_SITES {
-                more = true;
-                break;
+                return (sites, scanned, true);
             }
             sites.push(ProjectSite {
                 file: rel.clone(),
@@ -661,11 +648,8 @@ pub(crate) fn sites_in_project(
                 site,
             });
         }
-        if more {
-            break;
-        }
     }
-    (sites, scanned, more)
+    (sites, scanned, incomplete)
 }
 
 #[cfg(test)]
@@ -683,6 +667,25 @@ mod tests {
             )
             .expect("set language");
         parser.parse(src, None).expect("parse")
+    }
+
+    #[test]
+    fn test_project_usage_scan_stops_and_discloses_partial_results() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.rs", "a.rs"] {
+            std::fs::write(dir.path().join(name), "fn make() -> Foo { Foo { x: 1 } }").unwrap();
+        }
+        let steps = std::cell::Cell::new(0);
+        let query = UsageQuery::from_symbol(UsageKind::Construct, "Foo");
+        let (sites, scanned, partial) = sites_in_project(dir.path(), &query, || {
+            let stop = steps.get() > 0;
+            steps.set(steps.get() + 1);
+            stop
+        });
+        assert!(partial);
+        assert_eq!(scanned, 1);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].file, "a.rs");
     }
 
     const RUST_SRC: &str = r#"//! Doc comment mentioning Foo { name: 1 } must never be a site.

@@ -93,6 +93,65 @@ pub struct GenerationSnapshot {
     symbols: Option<SymbolReader>,
 }
 
+struct LeasedGeneration {
+    manifest: Manifest,
+    cas: Arc<Mutex<CasStore>>,
+    lease: GenerationLease,
+}
+
+impl LeasedGeneration {
+    fn open(root: &Path) -> Result<Self, SnapshotError> {
+        let generation = read_current_generation(root)
+            .ok_or_else(|| SnapshotError::NoCurrentGeneration(root.to_path_buf()))?;
+        let manifest = read_generation_manifest(root, generation)?;
+        let cas = Arc::new(Mutex::new(CasStore::open(root.join("cas"))?));
+        let lease = GenerationLease::acquire(cas.clone(), &manifest)?;
+        Ok(Self {
+            manifest,
+            cas,
+            lease,
+        })
+    }
+}
+
+/// Read just the PDG under the same retention lease as a full snapshot,
+/// without materializing the catalog or faulting unrelated layer pages.
+pub(crate) fn with_current_pdg<T>(
+    storage_root: &Path,
+    visit: impl FnOnce(&PdgReader) -> T,
+) -> Result<Option<T>, SnapshotError> {
+    let generation = LeasedGeneration::open(storage_root)?;
+    let Some(hash) = generation.manifest.layers.get(&LayerKind::Pdg) else {
+        return Ok(None);
+    };
+    let path = generation
+        .cas
+        .lock()
+        .expect("cas store mutex poisoned")
+        .blob_path(hash);
+    let reader = PdgReader::open(&path)?;
+    Ok(Some(visit(&reader)))
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotMode {
+    All,
+    #[cfg(feature = "cli")]
+    Hydration {
+        search: bool,
+    },
+}
+
+impl SnapshotMode {
+    fn opens_search(self) -> bool {
+        match self {
+            Self::All => true,
+            #[cfg(feature = "cli")]
+            Self::Hydration { search } => search,
+        }
+    }
+}
+
 impl GenerationSnapshot {
     /// Open a leased snapshot over the current generation at `storage_root`.
     ///
@@ -107,20 +166,36 @@ impl GenerationSnapshot {
     /// Fails if there is no current generation, the manifest is invalid, or
     /// any required layer is missing/corrupt.
     pub fn open(storage_root: impl AsRef<Path>) -> Result<Self, SnapshotError> {
-        let storage_root = storage_root.as_ref().to_path_buf();
-        let generation = read_current_generation(&storage_root)
-            .ok_or_else(|| SnapshotError::NoCurrentGeneration(storage_root.clone()))?;
-        let manifest = read_generation_manifest(&storage_root, generation)?;
+        Self::open_with_mode(storage_root.as_ref(), SnapshotMode::All)
+    }
 
-        let cas = Arc::new(Mutex::new(CasStore::open(storage_root.join("cas"))?));
-        let lease = GenerationLease::acquire(cas.clone(), &manifest)?;
+    /// Pin the whole identified generation, but only map the layers the
+    /// LeIndex heap graph and search-artifact compatibility readers consume.
+    #[cfg(feature = "cli")]
+    pub(crate) fn open_for_hydration(
+        storage_root: &Path,
+        search: bool,
+    ) -> Result<Self, SnapshotError> {
+        Self::open_with_mode(storage_root, SnapshotMode::Hydration { search })
+    }
+
+    fn open_with_mode(storage_root: &Path, mode: SnapshotMode) -> Result<Self, SnapshotError> {
+        let storage_root = storage_root.to_path_buf();
+        let LeasedGeneration {
+            manifest,
+            cas,
+            lease,
+        } = LeasedGeneration::open(&storage_root)?;
 
         // Db layer: decode + materialize the SQLite catalog into a temp file.
-        let db_hash = manifest
-            .layers
-            .get(&LayerKind::Db)
-            .copied()
-            .ok_or(SnapshotError::MissingDbLayer { generation })?;
+        let db_hash =
+            manifest
+                .layers
+                .get(&LayerKind::Db)
+                .copied()
+                .ok_or(SnapshotError::MissingDbLayer {
+                    generation: manifest.generation,
+                })?;
         let db_bytes = {
             let store = cas.lock().expect("cas store mutex poisoned");
             store.get(&db_hash)?
@@ -136,26 +211,35 @@ impl GenerationSnapshot {
                 .expect("cas store mutex poisoned")
                 .blob_path(hash)
         };
-        let neural = manifest
-            .layers
-            .get(&LayerKind::Neural)
-            .map(|h| NeuralReader::open(&blob(&cas, h)))
-            .transpose()?;
-        let tfidf = manifest
-            .layers
-            .get(&LayerKind::Tfidf)
-            .map(|h| TfidfReader::open(&blob(&cas, h)))
-            .transpose()?;
+        let (neural, tfidf) = if mode.opens_search() {
+            let neural = manifest
+                .layers
+                .get(&LayerKind::Neural)
+                .map(|h| NeuralReader::open(&blob(&cas, h)))
+                .transpose()?;
+            let tfidf = manifest
+                .layers
+                .get(&LayerKind::Tfidf)
+                .map(|h| TfidfReader::open(&blob(&cas, h)))
+                .transpose()?;
+            (neural, tfidf)
+        } else {
+            (None, None)
+        };
         let pdg = manifest
             .layers
             .get(&LayerKind::Pdg)
             .map(|h| PdgReader::open(&blob(&cas, h)))
             .transpose()?;
-        let symbols = manifest
-            .layers
-            .get(&LayerKind::Symbols)
-            .map(|h| SymbolReader::open(&blob(&cas, h)))
-            .transpose()?;
+        let symbols = if matches!(mode, SnapshotMode::All) {
+            manifest
+                .layers
+                .get(&LayerKind::Symbols)
+                .map(|h| SymbolReader::open(&blob(&cas, h)))
+                .transpose()?
+        } else {
+            None
+        };
 
         Ok(GenerationSnapshot {
             storage_root,
@@ -169,6 +253,21 @@ impl GenerationSnapshot {
             pdg,
             symbols,
         })
+    }
+
+    /// Drop source vector mappings once the compatibility artifacts are
+    /// materialized. Keep the temp directory and lease alive for the hydrated
+    /// readers (including other processes attempting generation reclamation).
+    #[cfg(feature = "cli")]
+    pub(crate) fn release_vector_layers(&mut self) {
+        self.neural = None;
+        self.tfidf = None;
+    }
+
+    /// Drop the source graph mapping once its independent heap copy exists.
+    #[cfg(feature = "cli")]
+    pub(crate) fn release_pdg_layer(&mut self) {
+        self.pdg = None;
     }
 
     /// The generation number this snapshot reads.
