@@ -2,7 +2,7 @@
 //! snapshot, or rebuild it from the PDG, then finalize neural/persist state.
 //! Extracted from the main indexing module to keep it under the line-count gate.
 
-use super::layer_artifacts::MaterializedSearch;
+use super::layer_artifacts::{MaterializedSearch, materialize_search_artifacts};
 use crate::cli::index_builder;
 use crate::cli::leindex::LeIndex;
 use crate::search::search::PersistedVectorRows;
@@ -37,6 +37,141 @@ struct RestoredEngine {
 }
 
 impl LeIndex {
+    /// WS4 Task 14: wire the read path (PDG + search engine) onto the leased
+    /// mmap generation when `LEINDEX_FEATURE_GENERATION_READERS` is enabled
+    /// and the project has a current generation.
+    ///
+    /// Returns `Ok(true)` when the read path is served from the generation
+    /// (or was already wired on a previous call), `Ok(false)` when the flag is
+    /// off or no generation exists (the caller falls back to the legacy
+    /// heap-mirror path). The returned snapshot is retained on `self` so its
+    /// [`GenerationLease`](crate::storage::generation::lease::GenerationLease) keeps the generation's CAS blobs pinned for the
+    /// lifetime of this process.
+    pub(crate) fn try_hydrate_from_generation(&mut self) -> Result<bool> {
+        self.try_hydrate_from_generation_inner(Hydration::Full)
+    }
+
+    /// Graph-only variant: hydrate the PDG from the leased generation WITHOUT
+    /// restoring the search engine (snapshot + embedding mmaps). Graph-only
+    /// tools (read-symbol, symbol-lookup, project-map) never query the search
+    /// engine, so paying ~1s of artifact restoration per cold call was pure
+    /// added latency.
+    pub(crate) fn try_hydrate_generation_pdg_only(&mut self) -> Result<bool> {
+        if self.pdg.is_some() {
+            return Ok(true);
+        }
+        self.try_hydrate_from_generation_inner(Hydration::Graph)
+    }
+
+    pub(in crate::cli::leindex) fn try_hydrate_generation_for_cli_search(
+        &mut self,
+    ) -> Result<bool> {
+        self.try_hydrate_from_generation_inner(Hydration::CliSearch)
+    }
+
+    fn try_hydrate_from_generation_inner(&mut self, hydration: Hydration) -> Result<bool> {
+        let pdg_only = matches!(hydration, Hydration::Graph);
+        if !crate::feature_flags::FeatureFlag::GenerationReaders.is_enabled() {
+            return Ok(false);
+        }
+        if pdg_only && self.pdg.is_some() {
+            return Ok(true);
+        }
+        if self.generation_snapshot.is_some() {
+            return Ok(true);
+        }
+        let Some(storage_path) =
+            crate::cli::leindex::resolve_existing_storage_path(&self.project_path)
+        else {
+            return Ok(false);
+        };
+        let Some(generation) =
+            crate::storage::generation::lease::read_current_generation(&storage_path)
+        else {
+            return Ok(false);
+        };
+        // Check whether a CAS manifest exists for this generation. Legacy
+        // layouts (pre-migration full-copy) write a CURRENT file but do not
+        // have a manifest. In that case gracefully fall back to the legacy
+        // heap-mirror path instead of erroring.
+        let manifest_path = storage_path
+            .join(crate::storage::generation::lease::GENERATIONS_DIR)
+            .join(generation.to_string())
+            .join(crate::storage::generation::lease::MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Ok(false);
+        }
+        let mut snapshot = crate::storage::generation::GenerationSnapshot::open_for_hydration(
+            &storage_path,
+            !pdg_only,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open generation snapshot at {}",
+                storage_path.display()
+            )
+        })?;
+        let generation_db = crate::storage::schema::Storage::open_readonly(snapshot.db_path())?;
+        // Artifact path points at the snapshot's temp dir. The Search /
+        // Embedder / Tfidf / Neural / Fragments layers come from CAS (D2).
+        // Reuse the decoded Search metadata and the same engine validation
+        // as the mutable-root path; if it fails or a layer is
+        // absent, hydration takes the rebuild path. `persist_artifacts` stays
+        // false — the generation read path never writes legacy artifacts back
+        // into the store.
+        let materialized = if pdg_only {
+            None
+        } else {
+            match materialize_search_artifacts(&mut snapshot) {
+                Ok(search) => search,
+                Err(error) => {
+                    warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
+                    None
+                }
+            }
+        };
+        snapshot.release_vector_layers();
+        let artifact_path = snapshot
+            .db_path()
+            .parent()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| storage_path.clone());
+        // D4: hydrate the graph from the Pdg layer when the leased generation
+        // carries a v2 layer (the only kind this branch publishes). Decode
+        // failure or a missing/v1 layer falls back to the SQL catalog in the
+        // generation's Db layer — pre-migration generations still keep their
+        // graph rows there.
+        let prebuilt_pdg =
+            snapshot
+                .pdg()
+                .and_then(|reader| match reader.to_program_dependence_graph() {
+                    Ok(pdg) => Some(pdg),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "Generation Pdg layer decode failed; falling back to the SQL catalog"
+                        );
+                        None
+                    }
+                });
+        snapshot.release_pdg_layer();
+        self.load_from_storage_inner_at(
+            hydration,
+            Some(&generation_db),
+            artifact_path,
+            prebuilt_pdg,
+            materialized,
+        )?;
+        self.hydrated_generation
+            .store(snapshot.generation(), std::sync::atomic::Ordering::Release);
+        self.generation_snapshot = Some(snapshot);
+        info!(
+            project = %self.project_path.display(),
+            "Hydrated read path from leased mmap generation"
+        );
+        Ok(true)
+    }
+
     pub(super) fn load_from_storage_inner_at(
         &mut self,
         hydration: Hydration,
