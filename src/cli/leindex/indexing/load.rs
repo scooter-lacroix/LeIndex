@@ -10,6 +10,16 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// Resident layers depend on the consumer. Standalone search never uses the
+/// derived community partition (ranking and result metadata use graph nodes
+/// and edges); resident MCP/library engines still hydrate the full graph.
+#[derive(Clone, Copy)]
+pub(super) enum Hydration {
+    Full,
+    Graph,
+    CliSearch,
+}
+
 /// What a search snapshot yields before the graph is known.
 struct PreparedEngine {
     persisted_embedder: Option<index_builder::TfIdfEmbedder>,
@@ -29,7 +39,7 @@ struct RestoredEngine {
 impl LeIndex {
     pub(super) fn load_from_storage_inner_at(
         &mut self,
-        pdg_only: bool,
+        hydration: Hydration,
         storage_override: Option<&crate::storage::schema::Storage>,
         artifact_path: std::path::PathBuf,
         prebuilt_pdg: Option<crate::graph::pdg::ProgramDependenceGraph>,
@@ -37,6 +47,7 @@ impl LeIndex {
     ) -> Result<()> {
         crate::cli::mcp::request_meta::PROJECT_HYDRATIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pdg_only = matches!(hydration, Hydration::Graph);
         info!(
             "Loading project from storage: {} (pdg_only={})",
             self.project_id, pdg_only
@@ -67,14 +78,16 @@ impl LeIndex {
         };
         let mut pdg = pdg_loaded.context("Failed to load PDG from storage")?;
         #[cfg(feature = "community")]
-        if let Err(error) = crate::storage::community_store::load_community_memberships(
-            storage_override.unwrap_or(&self.storage),
-            &self.project_id,
-            crate::graph::community::COMMUNITY_ALGORITHM,
-            crate::graph::community::COMMUNITY_QUALITY,
-            crate::graph::community::COMMUNITY_RESOLUTION,
-            &mut pdg,
-        ) {
+        if !matches!(hydration, Hydration::CliSearch)
+            && let Err(error) = crate::storage::community_store::load_community_memberships(
+                storage_override.unwrap_or(&self.storage),
+                &self.project_id,
+                crate::graph::community::COMMUNITY_ALGORITHM,
+                crate::graph::community::COMMUNITY_QUALITY,
+                crate::graph::community::COMMUNITY_RESOLUTION,
+                &mut pdg,
+            )
+        {
             warn!(%error, "Failed to hydrate persisted community memberships");
         }
         info!(

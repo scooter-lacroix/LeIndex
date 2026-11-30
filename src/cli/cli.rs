@@ -4,7 +4,7 @@
 
 use crate::cli::leindex::LeIndex;
 use crate::cli::mcp::McpServer;
-use crate::cli::mcp::output::render_tool_output;
+use crate::cli::mcp::output::{render::render_cli_search, render_tool_output};
 #[cfg(test)]
 use mcp_commands::find_tool_handler;
 use mcp_commands::{
@@ -19,7 +19,6 @@ use anyhow::Context;
 use anyhow::Result as AnyhowResult;
 use clap::{Parser, error::ErrorKind};
 use phase_commands::{PhaseCommandArgs, cmd_phase_impl};
-use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
@@ -336,25 +335,27 @@ fn cmd_daemon_impl(action: Option<DaemonAction>) -> AnyhowResult<()> {
 /// This keeps CLI output clean and token-efficient for LLM consumers while
 /// preserving full diagnostics behind the `--verbose` flag.
 fn init_logging_impl(verbose: bool) {
-    // `--verbose` is an explicit opt-in and outranks the environment. Without
-    // it, honour `RUST_LOG` so the documented `RUST_LOG=debug leindex index .`
-    // (docs/CLI.md) actually takes effect; the pre-`RUST_LOG` form used
-    // `with_max_level`, which silently ignored the variable and left remote
-    // embedding failures invisible except by their coarse `warn!` summary.
-    // Default stays WARN: CLI output remains clean for LLM consumers.
-    let filter = if verbose {
-        tracing_subscriber::EnvFilter::new("debug")
+    let rust_log = (!verbose).then(|| std::env::var("RUST_LOG").ok()).flatten();
+    let _ =
+        tracing::dispatcher::set_global_default(cli_logging_dispatch(verbose, rust_log.as_deref()));
+}
+
+fn cli_logging_dispatch(verbose: bool, rust_log: Option<&str>) -> tracing::Dispatch {
+    // Only a user-supplied directive needs the dynamic EnvFilter. A fixed
+    // level avoids compiling/evaluating a directive in every CLI process.
+    let subscriber = tracing_subscriber::fmt().with_writer(std::io::stderr);
+    if !verbose
+        && let Some(filter) =
+            rust_log.and_then(|value| tracing_subscriber::EnvFilter::builder().parse(value).ok())
+    {
+        return tracing::Dispatch::new(subscriber.with_env_filter(filter).finish());
+    }
+    let level = if verbose {
+        tracing::Level::DEBUG
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+        tracing::Level::WARN
     };
-
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .finish();
-
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    tracing::Dispatch::new(subscriber.with_max_level(level).finish())
 }
 
 fn maybe_complete_post_install_actions(command: &Commands) {
@@ -682,14 +683,25 @@ fn cmd_search_impl(
 
     info!("Searching for: {}", query);
 
-    // Create LeIndex and try to load from storage
-    let mut leindex = LeIndex::new(&canonical_path).context("Failed to create LeIndex instance")?;
-
-    // Load from storage if available
-    if let Err(e) = leindex.load_from_storage() {
-        warn!("Failed to load from storage: {}", e);
-        warn!("Project may not be indexed. Run 'leindex index' first.");
-    }
+    let reader = match LeIndex::try_open_search_reader(&canonical_path) {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::debug!(%error, "Read-only search open failed; trying the normal storage path");
+            None
+        }
+    };
+    let mut leindex = match reader {
+        Some(reader) => reader,
+        None => {
+            let mut leindex =
+                LeIndex::new(&canonical_path).context("Failed to create LeIndex instance")?;
+            if let Err(error) = leindex.load_from_storage() {
+                warn!("Failed to load from storage: {}", error);
+                warn!("Project may not be indexed. Run 'leindex index' first.");
+            }
+            leindex
+        }
+    };
 
     // Perform search
     let results = leindex
@@ -710,38 +722,7 @@ fn cmd_search_impl(
         return Ok(());
     }
 
-    // Convert results to JSON value for formatter
-    let results_json = Value::Array(
-        results
-            .into_iter()
-            .map(|r| {
-                serde_json::json!({
-                    "rank": r.rank,
-                    "symbol": r.symbol_name,
-                    "file_path": r.file_path,
-                    "node_id": r.node_id,
-                    "score": r.score.overall,
-                    "tfidf_score": r.score.tfidf,
-                    "neural_score": r.score.neural,
-                    "text_score": r.score.text_match,
-                    "structural_score": r.score.structural,
-                    "context": r.context,
-                    "language": r.language,
-                })
-            })
-            .collect(),
-    );
-
-    // Use the unified CLI renderer so the search output matches the
-    // shape of `leindex tools run leindex.search`.
-    println!(
-        "{}",
-        render_tool_output(
-            "leindex.search",
-            &results_json,
-            &serde_json::json!({ "query": &query }),
-        )
-    );
+    println!("{}", render_cli_search(&results, &query));
 
     Ok(())
 }

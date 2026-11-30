@@ -711,3 +711,29 @@ fn test_analysis_output_empty_results_message() {
         "empty results must print 'No results found'"
     );
 }
+
+#[test]
+fn test_cli_logging_preserves_rust_log_precedence_and_empty_filter() {
+    use tracing::Level;
+
+    fn levels(verbose: bool, rust_log: Option<&str>) -> [bool; 5] {
+        tracing::dispatcher::with_default(&cli_logging_dispatch(verbose, rust_log), || {
+            [
+                tracing::enabled!(target: "leindex_filter_test", Level::ERROR),
+                tracing::enabled!(target: "leindex_filter_test", Level::WARN),
+                tracing::enabled!(target: "leindex_filter_test", Level::INFO),
+                tracing::enabled!(target: "leindex_filter_test", Level::DEBUG),
+                tracing::enabled!(target: "unrelated_filter_test", Level::DEBUG),
+            ]
+        })
+    }
+
+    assert_eq!(levels(false, None), [true, true, false, false, false]);
+    assert_eq!(levels(false, Some("?")), levels(false, None));
+    assert_eq!(levels(false, Some("")), [false, false, false, false, false]);
+    assert_eq!(
+        levels(false, Some("warn,leindex_filter_test=debug")),
+        [true, true, true, true, false],
+    );
+    assert_eq!(levels(true, Some("error")), [true, true, true, true, true],);
+}

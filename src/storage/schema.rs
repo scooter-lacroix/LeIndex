@@ -552,6 +552,23 @@ impl Storage {
             .map_err(|_| rusqlite::Error::InvalidQuery)
     }
 
+    /// Find an existing identity for an already canonicalized project path.
+    #[cfg(feature = "cli")]
+    pub(crate) fn find_registered_project_id(
+        &self,
+        canonical_path: &Path,
+    ) -> SqliteResult<Option<UniqueProjectId>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT unique_project_id FROM project_metadata WHERE canonical_path = ?1",
+                [canonical_path.to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(id.as_deref().and_then(UniqueProjectId::parse_id))
+    }
+
     /// Store project metadata.
     ///
     /// This persists the unique project ID and associated metadata.

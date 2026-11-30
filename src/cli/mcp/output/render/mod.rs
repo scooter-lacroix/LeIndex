@@ -11,6 +11,7 @@
 //! normalized tool name to the right `render_*` function.
 
 use serde_json::Value;
+use std::fmt::Write as _;
 
 use super::diff::render_default;
 use super::{
@@ -264,9 +265,7 @@ fn search_result_text(result: &Value) -> Option<&str> {
             result
                 .get("context")
                 .and_then(|v| v.as_str())
-                .and_then(|text| text.lines().next())
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
+                .and_then(first_context_line)
         })
         .or_else(|| {
             result
@@ -277,64 +276,122 @@ fn search_result_text(result: &Value) -> Option<&str> {
         })
 }
 
-fn render_search_result_preview(result: &Value, color: bool) -> String {
-    let (dim, reset) = if color { (DIM, RESET) } else { ("", "") };
-    if let Some(text) = search_result_text(result) {
-        return format!("      {dim}{}{reset}\n", truncate_chars(text, 160));
-    }
-
-    let Some(range) = result.get("byte_range").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    if range.len() != 2 {
-        return String::new();
-    }
-    let start = range[0].as_u64().unwrap_or(0);
-    let end = range[1].as_u64().unwrap_or(0);
-    if end <= start {
-        return String::new();
-    }
-    format!("      {dim}(bytes {start}-{end}){reset}\n")
+/// Borrow only the fields the human-readable renderer actually consumes.
+struct SearchRow<'a> {
+    file: &'a str,
+    symbol: Option<&'a str>,
+    symbol_type: Option<&'a str>,
+    line: Option<u64>,
+    score: Option<f64>,
+    preview: Option<&'a str>,
+    byte_range: Option<(u64, u64)>,
 }
 
-fn render_search_result(result: &Value, index: usize, color: bool) -> String {
-    let (bold, yellow, cyan, dim, reset) = if color {
-        (BOLD, LIGHT_YELLOW, LIGHT_CYAN, DIM, RESET)
-    } else {
-        ("", "", "", "", "")
-    };
-    let file = result
-        .get("file_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("?");
-    let mut out = format!("  {bold}{}.{reset} {yellow}{file}{reset}", index + 1);
+impl<'a> SearchRow<'a> {
+    fn from_tool_result(result: &'a Value) -> Self {
+        let score = result.get("score");
+        Self {
+            file: result
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            symbol: result
+                .get("symbol")
+                .or_else(|| result.get("symbol_name"))
+                .and_then(Value::as_str),
+            symbol_type: result.get("symbol_type").and_then(Value::as_str),
+            line: result.get("line_number").and_then(Value::as_u64),
+            score: score
+                .and_then(|score| score.get("overall"))
+                .and_then(Value::as_f64)
+                .or_else(|| score.and_then(Value::as_f64)),
+            preview: search_result_text(result),
+            byte_range: match result
+                .get("byte_range")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+            {
+                Some([start, end]) => {
+                    Some((start.as_u64().unwrap_or(0), end.as_u64().unwrap_or(0)))
+                }
+                _ => None,
+            },
+        }
+    }
 
-    if let Some(symbol) = result
-        .get("symbol")
-        .or_else(|| result.get("symbol_name"))
-        .and_then(|v| v.as_str())
-    {
-        out.push_str(&format!(" :: {cyan}{symbol}{reset}"));
+    fn from_cli_result(result: &'a crate::search::search::SearchResult) -> Self {
+        let score = f64::from(result.score.overall);
+        Self {
+            file: &result.file_path,
+            symbol: Some(&result.symbol_name),
+            // The standalone CLI has historically displayed only the
+            // summary; richer fields remain on the structured tool surface.
+            symbol_type: None,
+            line: None,
+            score: score.is_finite().then_some(score),
+            preview: result.context.as_deref().and_then(first_context_line),
+            byte_range: None,
+        }
     }
-    if let Some(symbol_type) = result.get("symbol_type").and_then(|v| v.as_str()) {
-        out.push_str(&format!(" {dim}[{symbol_type}]{reset}"));
+
+    fn append(&self, out: &mut String, index: usize, color: bool) {
+        let (bold, yellow, cyan, dim, reset) = if color {
+            (BOLD, LIGHT_YELLOW, LIGHT_CYAN, DIM, RESET)
+        } else {
+            ("", "", "", "", "")
+        };
+        let _ = write!(
+            out,
+            "  {bold}{}.{reset} {yellow}{}{reset}",
+            index + 1,
+            self.file
+        );
+        if let Some(symbol) = self.symbol {
+            let _ = write!(out, " :: {cyan}{symbol}{reset}");
+        }
+        if let Some(symbol_type) = self.symbol_type {
+            let _ = write!(out, " {dim}[{symbol_type}]{reset}");
+        }
+        if let Some(line) = self.line {
+            let _ = write!(out, " {dim}:{line}{reset}");
+        }
+        if let Some(score) = self.score {
+            let _ = write!(out, "  {dim}{}%{reset}", (score * 100.0).round() as usize);
+        }
+        out.push('\n');
+        if let Some(text) = self.preview {
+            let _ = writeln!(out, "      {dim}{}{reset}", truncate_chars(text, 160));
+        } else if let Some((start, end)) = self.byte_range
+            && end > start
+        {
+            let _ = writeln!(out, "      {dim}(bytes {start}-{end}){reset}");
+        }
     }
-    if let Some(line) = result.get("line_number").and_then(|v| v.as_u64()) {
-        out.push_str(&format!(" {dim}:{line}{reset}"));
-    }
-    if let Some(score) = result
-        .get("score")
-        .and_then(|v| v.get("overall"))
-        .and_then(|v| v.as_f64())
-        .or_else(|| result.get("score").and_then(|v| v.as_f64()))
-    {
-        out.push_str(&format!(
-            "  {dim}{}%{reset}",
-            (score * 100.0).round() as usize
-        ));
-    }
+}
+
+fn first_context_line(text: &str) -> Option<&str> {
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn search_header(query: &str, len: usize, color: bool) -> String {
+    let mut out = header(&format!("Search: \"{}\" ({} results)", query, len), color);
     out.push('\n');
-    out.push_str(&render_search_result_preview(result, color));
+    out
+}
+
+/// Format standalone search results directly, without building a JSON tree
+/// merely to read a subset of its fields back into the shared renderer.
+pub(crate) fn render_cli_search(
+    results: &[crate::search::search::SearchResult],
+    query: &str,
+) -> String {
+    let mut out = search_header(query, results.len(), true);
+    for (index, result) in results.iter().enumerate() {
+        SearchRow::from_cli_result(result).append(&mut out, index, true);
+    }
     out
 }
 
@@ -347,13 +404,9 @@ fn render_search(data: &Value, query: &str, color: bool) -> String {
             query,
         );
     }
-    let mut out = header(
-        &format!("Search: \"{}\" ({} results)", query, arr.len()),
-        color,
-    );
-    out.push('\n');
-    for (idx, r) in arr.iter().enumerate() {
-        out.push_str(&render_search_result(r, idx, color));
+    let mut out = search_header(query, arr.len(), color);
+    for (idx, result) in arr.iter().enumerate() {
+        SearchRow::from_tool_result(result).append(&mut out, idx, color);
     }
     // Low-signal warning (F-07): when the top composite score is below the
     // confidence floor the handler flags it; make that visible in the text

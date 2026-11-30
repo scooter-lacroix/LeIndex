@@ -1456,3 +1456,57 @@ fn test_render_edit_apply_validation_echoes_survive_the_l1_transport_chain() {
     );
     assert!(s.contains("Applied: src/a.rs:L1-5 (+4/-0) in fn a"), "{s}");
 }
+
+#[test]
+fn test_typed_cli_search_matches_previous_json_projection() {
+    use crate::search::{ranking::Score, search::SearchResult};
+
+    let hit = SearchResult {
+        rank: 1,
+        node_id: "s1".into(),
+        file_path: "src/entrée.rs".into(),
+        symbol_name: "recherche".into(),
+        symbol_type: Some("function".into()),
+        signature: Some("unused by the standalone summary".into()),
+        complexity: 4,
+        caller_count: None,
+        dependency_count: None,
+        language: "rust".into(),
+        score: Score {
+            overall: 0.875,
+            ..Score::default()
+        },
+        context: Some(format!("  {}  \nignored second line", "é".repeat(200))),
+        byte_range: (0, 22),
+        fragment_byte_range: None,
+        line_number: Some(9),
+    };
+    let mut blank = hit.clone();
+    blank.symbol_name.clear();
+    blank.score.overall = f32::NAN;
+    blank.context = Some("\nnot a first line".to_string());
+    let results = [hit, blank];
+
+    // This is the exact visible subset of the old standalone JSON projection.
+    let previous = Value::Array(
+        results
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "file_path": row.file_path,
+                    "symbol": row.symbol_name,
+                    "score": row.score.overall,
+                    "context": row.context,
+                })
+            })
+            .collect(),
+    );
+    assert_eq!(
+        render_cli_search(&results, "unicode"),
+        render_tool_output(
+            "leindex.search",
+            &previous,
+            &serde_json::json!({ "query": "unicode" })
+        )
+    );
+}

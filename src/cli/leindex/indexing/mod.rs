@@ -26,6 +26,7 @@ mod neural_publish;
 mod incremental_base;
 mod layer_artifacts;
 mod load;
+use load::Hydration;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -1550,7 +1551,7 @@ impl LeIndex {
     /// Hydrate directly from the mutable root. Indexing recovery uses this
     /// only for validated checkpoint artifacts that are not current yet.
     fn load_from_mutable_storage(&mut self) -> Result<()> {
-        self.load_from_storage_inner(false)
+        self.load_from_storage_inner(Hydration::Full)
     }
 
     /// Hydrate queries from the generation selected by `CURRENT`.
@@ -1580,7 +1581,7 @@ impl LeIndex {
                 .with_context(|| {
                     format!("Failed to open active generation at {}", active.display())
                 })?;
-        self.load_from_storage_inner_at(false, Some(&active_storage), active, None, None)
+        self.load_from_storage_inner_at(Hydration::Full, Some(&active_storage), active, None, None)
     }
 
     /// Re-hydrate from the CURRENT generation even when a generation snapshot
@@ -1607,7 +1608,7 @@ impl LeIndex {
     /// [`GenerationLease`] keeps the generation's CAS blobs pinned for the
     /// lifetime of this process.
     pub(crate) fn try_hydrate_from_generation(&mut self) -> Result<bool> {
-        self.try_hydrate_from_generation_inner(false)
+        self.try_hydrate_from_generation_inner(Hydration::Full)
     }
 
     /// Graph-only variant: hydrate the PDG from the leased generation WITHOUT
@@ -1619,10 +1620,15 @@ impl LeIndex {
         if self.pdg.is_some() {
             return Ok(true);
         }
-        self.try_hydrate_from_generation_inner(true)
+        self.try_hydrate_from_generation_inner(Hydration::Graph)
     }
 
-    fn try_hydrate_from_generation_inner(&mut self, pdg_only: bool) -> Result<bool> {
+    pub(super) fn try_hydrate_generation_for_cli_search(&mut self) -> Result<bool> {
+        self.try_hydrate_from_generation_inner(Hydration::CliSearch)
+    }
+
+    fn try_hydrate_from_generation_inner(&mut self, hydration: Hydration) -> Result<bool> {
+        let pdg_only = matches!(hydration, Hydration::Graph);
         if !crate::feature_flags::FeatureFlag::GenerationReaders.is_enabled() {
             return Ok(false);
         }
@@ -1708,7 +1714,7 @@ impl LeIndex {
                 });
         snapshot.release_pdg_layer();
         self.load_from_storage_inner_at(
-            pdg_only,
+            hydration,
             Some(&generation_db),
             artifact_path,
             prebuilt_pdg,
@@ -1727,7 +1733,7 @@ impl LeIndex {
     /// Load PDG from storage without populating the search engine.
     /// Used by index_project() when it will call index_nodes() afterwards.
     pub fn load_pdg_from_storage(&mut self) -> Result<()> {
-        self.load_from_storage_inner(true)
+        self.load_from_storage_inner(Hydration::Graph)
     }
 
     /// Graph-only hydration from the generation selected by `CURRENT`.
@@ -1746,11 +1752,11 @@ impl LeIndex {
                 .with_context(|| {
                     format!("Failed to open active generation at {}", active.display())
                 })?;
-        self.load_from_storage_inner_at(true, Some(&active_storage), active, None, None)
+        self.load_from_storage_inner_at(Hydration::Graph, Some(&active_storage), active, None, None)
     }
 
-    fn load_from_storage_inner(&mut self, pdg_only: bool) -> Result<()> {
-        self.load_from_storage_inner_at(pdg_only, None, self.storage_path.clone(), None, None)
+    fn load_from_storage_inner(&mut self, hydration: Hydration) -> Result<()> {
+        self.load_from_storage_inner_at(hydration, None, self.storage_path.clone(), None, None)
     }
 }
 
