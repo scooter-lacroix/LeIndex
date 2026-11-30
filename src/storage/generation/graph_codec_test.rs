@@ -97,6 +97,9 @@ fn test_hydrated_nodes_share_their_file_path() {
     assert!(Arc::ptr_eq(path("alpha"), path("beta")));
     assert!(!Arc::ptr_eq(path("alpha"), path("gamma")));
     assert_eq!(canonical_pdg(&decoded), canonical_pdg(&pdg));
+    assert!(!decoded.trigram_index_is_initialized());
+    let expected = crate::graph::trigram::TrigramIndex::build_from_pdg(&decoded);
+    assert_eq!(decoded.trigram_index().serialize(), expected.serialize());
 }
 
 #[test]

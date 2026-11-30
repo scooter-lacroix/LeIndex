@@ -6,8 +6,8 @@
 //! synthesizes from a legacy catalog, so generation layers produced by
 //! migration and by live publication are interchangeable. Decode direction:
 //! a [`PdgReader`] over a version-2 payload rebuilds the full graph
-//! (nodes with every field, edges with metadata, precision markers,
-//! trigram index) without touching the SQL catalog.
+//! (nodes with every field, edges with metadata, and precision markers)
+//! without touching the SQL catalog. Trigram postings remain lazy.
 //!
 //! Edge endpoints reference nodes by their **interned `node.id` string id**
 //! (not a positional row index) — the convention shared with the migration
@@ -412,7 +412,7 @@ impl PdgReader {
     /// Decode a version-2 PDG layer into a full in-memory graph.
     ///
     /// Rebuilds every `Node` field, edge metadata (sentinels → `None`),
-    /// precision markers, and the trigram index. Version-1 payloads are
+    /// and precision markers. Trigrams are lazy. Version-1 payloads are
     /// rejected (they are positional catalog snapshots; hydrate those through
     /// the legacy SQL path).
     pub fn to_program_dependence_graph(&self) -> Result<ProgramDependenceGraph, GraphCodecError> {
@@ -512,7 +512,6 @@ impl PdgReader {
                 },
             );
         }
-        graph.rebuild_trigram_index();
         Ok(())
     }
 }
@@ -633,7 +632,6 @@ pub fn collapse_for_layer(pdg: &ProgramDependenceGraph) -> ProgramDependenceGrap
         let target = node_index_by_id[target_id];
         collapsed.add_edge(source, target, edge.clone());
     }
-    collapsed.rebuild_trigram_index();
     collapsed
 }
 

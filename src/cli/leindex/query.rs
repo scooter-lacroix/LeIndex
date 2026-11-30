@@ -1505,6 +1505,33 @@ mod tests {
     use crate::cli::memory::CacheEntry;
     use crate::search::{ranking::Score, search::SearchResult};
 
+    #[test]
+    fn test_fuzzy_ties_keep_first_graph_index_with_lazy_trigrams() {
+        use crate::graph::pdg::{Node, NodeType, ProgramDependenceGraph};
+
+        let mut lazy = ProgramDependenceGraph::new();
+        for (id, path) in [("first", "one.rs"), ("second", "two.rs")] {
+            lazy.add_node(Node {
+                id: id.into(),
+                node_type: NodeType::Function,
+                name: "network_client".into(),
+                file_path: path.into(),
+                byte_range: (0, 0),
+                complexity: 1,
+                language: "rust".into(),
+            });
+        }
+        let mut eager = lazy.clone();
+        eager.rebuild_trigram_index();
+        let expected = eager.find_by_id("first").unwrap();
+        assert!(!lazy.trigram_index_is_initialized());
+        assert_eq!(super::fuzzy_find_node(&lazy, "network"), Some(expected));
+        assert_eq!(
+            super::fuzzy_find_node(&lazy, "network"),
+            super::fuzzy_find_node(&eager, "network")
+        );
+    }
+
     fn cached_result(node_id: &str) -> SearchResult {
         SearchResult {
             rank: 1,

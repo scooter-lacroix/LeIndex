@@ -887,3 +887,111 @@ fn test_batch_repath_moves_weights_and_indexes() {
         "the (name, file) key follows the batch"
     );
 }
+
+#[test]
+fn test_trigram_cache_is_built_once_and_does_not_change_wire_bytes() {
+    use std::sync::Barrier;
+
+    let mut pdg = ProgramDependenceGraph::new();
+    for (id, file) in [("id-first", "src/first.rs"), ("id-second", "src/second.rs")] {
+        pdg.add_node(make_node(id, "network_client", file, NodeType::Function));
+    }
+    let snapshot = pdg.serialize().unwrap();
+    let pdg = ProgramDependenceGraph::deserialize(&snapshot).unwrap();
+    assert!(!pdg.trigram_index_is_initialized());
+    let before_fuzzy_lookup = pdg.serialize().unwrap();
+
+    let expected = TrigramIndex::build_from_pdg(&pdg);
+    let barrier = Barrier::new(5);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    pdg.trigram_index()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let actual = pdg.trigram_index();
+        for reader in readers {
+            assert!(std::ptr::eq(reader.join().unwrap(), actual));
+        }
+        assert_eq!(actual.serialize(), expected.serialize());
+        assert_eq!(actual.query("network_client"), Some(vec![0, 1]));
+    });
+    assert_eq!(pdg.serialize().unwrap(), before_fuzzy_lookup);
+}
+
+#[test]
+fn test_deferred_trigrams_follow_mutation_and_clone() {
+    let mut pdg = ProgramDependenceGraph::new();
+    let retained = pdg.add_node(make_node(
+        "stable",
+        "alpha",
+        "old-town.rs",
+        NodeType::Function,
+    ));
+    let removed = pdg.add_node(make_node(
+        "discarded",
+        "omit_this",
+        "discard.rs",
+        NodeType::Function,
+    ));
+    assert!(pdg.repath_node(retained, "new-city.rs"));
+    assert!(pdg.remove_node(removed).is_some());
+
+    assert!(!pdg.trigram_index_is_initialized());
+    let mut sibling = pdg.clone();
+    assert!(!sibling.trigram_index_is_initialized());
+    let index = pdg.trigram_index();
+    assert_eq!(index.query("new-city"), Some(vec![retained.index() as u32]));
+    assert_eq!(index.query("old-town"), Some(Vec::new()));
+    assert_eq!(index.query("omit_this"), Some(Vec::new()));
+    assert!(!sibling.trigram_index_is_initialized());
+    let warmed_clone = pdg.clone();
+    assert!(warmed_clone.trigram_index_is_initialized());
+
+    // A bulk insertion after first use invalidates the derived index. Ordinary
+    // insertion, move and removal after first use keep it current in place.
+    let extra = pdg.add_node_without_trigrams(make_node(
+        "second",
+        "beta",
+        "sibling.rs",
+        NodeType::Function,
+    ));
+    assert!(!pdg.trigram_index_is_initialized());
+    assert_eq!(
+        pdg.trigram_index().query("beta"),
+        Some(vec![extra.index() as u32])
+    );
+    assert!(pdg.repath_node(extra, "relocated.rs"));
+    assert_eq!(pdg.trigram_index().query("sibling"), Some(Vec::new()));
+    assert_eq!(
+        pdg.trigram_index().query("relocated"),
+        Some(vec![extra.index() as u32])
+    );
+    assert!(pdg.remove_node(extra).is_some());
+    let added = pdg.add_node(make_node("third", "gamma", "third.rs", NodeType::Function));
+    assert_eq!(
+        pdg.trigram_index().query("gamma"),
+        Some(vec![added.index() as u32])
+    );
+
+    assert_eq!(
+        warmed_clone.trigram_index().query("gamma"),
+        Some(Vec::new())
+    );
+    assert_eq!(sibling.trigram_index().query("gamma"), Some(Vec::new()));
+    sibling.get_node_mut(retained).unwrap().complexity = 10;
+    assert!(!sibling.trigram_index_is_initialized());
+    assert_eq!(sibling.trigram_index().query("gamma"), Some(Vec::new()));
+    for node in sibling.node_weights_mut() {
+        node.complexity += 1;
+    }
+    assert!(!sibling.trigram_index_is_initialized());
+    assert_eq!(
+        sibling.trigram_index().query("new-city"),
+        Some(vec![retained.index() as u32])
+    );
+}
