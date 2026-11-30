@@ -81,6 +81,107 @@ fn test_noncanonical_stdio_uses_full_cli() {
     }
 }
 
+fn assert_search_parser_parity(args: &[std::ffi::OsString]) {
+    assert!(
+        args.iter().skip(1).any(|arg| is_search_command_token(arg)),
+        "compact route must recognize {args:?}"
+    );
+    let lean = parse_search_only(args.iter().cloned()).expect("compact parser accepts search");
+    let full = Cli::try_parse_from(args).expect("full parser accepts search");
+    assert_eq!(format!("{lean:?}"), format!("{full:?}"), "{args:?}");
+}
+
+#[test]
+fn test_compact_search_parser_matches_full_cli() {
+    let cases: &[&[&str]] = &[
+        &["search", "connect database"],
+        &[
+            "leindex_search",
+            "query",
+            "--project",
+            "repo dir",
+            "--top-k=0",
+        ],
+        &["--project", "repo", "-v", "search", "query", "--top-k", "2"],
+        &["search", "-vp", "repo", "--rerank=off", "query"],
+        &["search", "--memory-report", "report.json", "--", "--help"],
+        &["--memory-report=report.json", "search", "--", "--version"],
+        &["--stdio", "search", "query"],
+        &["--project", "search", "search", "second instance"],
+        &["search", "query", "--rerank", "system-one"],
+    ];
+    for args in cases {
+        let args = std::iter::once("leindex")
+            .chain(args.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        assert_search_parser_parity(&args);
+    }
+}
+
+#[test]
+fn test_compact_search_parser_defers_help_errors_and_other_commands() {
+    let cases: &[(&[&str], Option<ErrorKind>)] = &[
+        (&["search", "--help"], Some(ErrorKind::DisplayHelp)),
+        (&["help", "search"], Some(ErrorKind::DisplayHelp)),
+        (&["search", "--version"], Some(ErrorKind::UnknownArgument)),
+        (&["search"], Some(ErrorKind::MissingRequiredArgument)),
+        (
+            &["search", "query", "--bogus"],
+            Some(ErrorKind::UnknownArgument),
+        ),
+        (
+            &["search", "query", "--stdio"],
+            Some(ErrorKind::UnknownArgument),
+        ),
+        (
+            &["search", "query", "--rerank", "other"],
+            Some(ErrorKind::InvalidValue),
+        ),
+        (
+            &["search", "query", "--top-k", "nope"],
+            Some(ErrorKind::ValueValidation),
+        ),
+        (
+            &["search", "query", "--top-k=2", "--top-k=3"],
+            Some(ErrorKind::ArgumentConflict),
+        ),
+        (&["--project", "search", "mcp"], None),
+        (&["mcp", "--stdio"], None),
+    ];
+    for (args, kind) in cases {
+        let args = std::iter::once("leindex")
+            .chain(args.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        assert!(
+            parse_search_only(args.iter().cloned()).is_none(),
+            "{args:?}"
+        );
+        assert_eq!(
+            Cli::try_parse_from(&args).err().map(|e| e.kind()),
+            *kind,
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_compact_search_parser_preserves_non_utf8_project_path() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let args = [
+        OsString::from("leindex"),
+        OsString::from("leindex_search"),
+        OsString::from("query"),
+        OsString::from("--project"),
+        OsString::from_vec(b"repo\xff".to_vec()),
+    ];
+    assert_search_parser_parity(&args);
+}
+
 #[test]
 fn test_search_command() {
     let cli = Cli::try_parse_from(["leindex", "search", "test query"]).unwrap();

@@ -41,44 +41,55 @@ const POST_INSTALL_STAR_MARKER: &str = ".github-starred";
 const POST_INSTALL_VERSION_MARKER: &str = ".post-install-version";
 const REPO_STAR_ENDPOINT: &str = "user/starred/scooter-lacroix/LeIndex";
 
-/// LeIndex - Code Search and Analysis Engine
-#[derive(Parser, Debug)]
-#[command(name = "leindex")]
-#[command(author = "LeIndex Contributors")]
-#[command(version = env!("CARGO_PKG_VERSION"))]
-#[command(about = "Index, search, and analyze codebases with semantic understanding", long_about = None)]
-#[command(subcommand_required = false)]
-#[command(arg_required_else_help = false)]
-pub struct Cli {
-    /// Path to the project directory
-    #[arg(global = true, long = "project", short = 'p')]
-    pub project_path: Option<PathBuf>,
+// Both parsers use the same global options so the compact parser cannot drift
+// from the canonical one when a flag or default changes.
+macro_rules! cli_with_commands {
+    ($visibility:vis $name:ident, $command:ident) => {
+        /// LeIndex - Code Search and Analysis Engine
+        #[derive(Parser, Debug)]
+        #[command(name = "leindex")]
+        #[command(author = "LeIndex Contributors")]
+        #[command(version = env!("CARGO_PKG_VERSION"))]
+        #[command(about = "Index, search, and analyze codebases with semantic understanding", long_about = None)]
+        #[command(subcommand_required = false)]
+        #[command(arg_required_else_help = false)]
+        $visibility struct $name {
+            /// Path to the project directory
+            #[arg(global = true, long = "project", short = 'p')]
+            pub project_path: Option<PathBuf>,
 
-    /// Enable verbose logging
-    #[arg(global = true, long = "verbose", short = 'v')]
-    pub verbose: bool,
+            /// Enable verbose logging
+            #[arg(global = true, long = "verbose", short = 'v')]
+            pub verbose: bool,
 
-    /// Compatibility flag for some AI tools (defaults to MCP stdio mode)
-    #[arg(long = "stdio")]
-    pub stdio: bool,
+            /// Compatibility flag for some AI tools (defaults to MCP stdio mode)
+            #[arg(long = "stdio")]
+            pub stdio: bool,
 
-    /// Write a lightweight memory summary to PATH on graceful shutdown.
-    ///
-    /// The report is a compact JSON file containing peak RSS and phase-level
-    /// max/sample information. Also enabled by the `LEINDEX_MEMORY_REPORT`
-    /// environment variable (the CLI flag takes precedence).
-    #[arg(global = true, long = "memory-report", value_name = "PATH")]
-    pub memory_report: Option<PathBuf>,
+            /// Write a lightweight memory summary to PATH on graceful shutdown.
+            ///
+            /// The report is a compact JSON file containing peak RSS and phase-level
+            /// max/sample information. Also enabled by the `LEINDEX_MEMORY_REPORT`
+            /// environment variable (the CLI flag takes precedence).
+            #[arg(global = true, long = "memory-report", value_name = "PATH")]
+            pub memory_report: Option<PathBuf>,
 
-    /// Subcommand to execute
-    #[command(subcommand)]
-    pub command: Option<Commands>,
+            /// Subcommand to execute
+            #[command(subcommand)]
+            pub command: Option<$command>,
+        }
+    };
 }
 
 /// Clap command grammar (`Commands` and its nested action enums).
 #[path = "cli_commands.rs"]
 mod cli_commands;
 pub use cli_commands::{Commands, DaemonAction, ServiceAction, ToolCommands};
+
+use cli_commands::{SEARCH_COMMAND_ALIAS, SEARCH_COMMAND_NAME, SearchOnlyCommand};
+
+cli_with_commands!(pub Cli, Commands);
+cli_with_commands!(SearchOnlyCli, SearchOnlyCommand);
 
 impl Cli {
     /// Run the CLI
@@ -1595,12 +1606,51 @@ fn canonical_stdio_cli(first: Option<&OsStr>, second: Option<&OsStr>) -> Option<
     })
 }
 
+/// Successful searches need only one branch of the command grammar. Avoid
+/// constructing unrelated command arguments/metadata in each short-lived
+/// process. The full parser still owns help, errors and every other command.
+fn parse_search_only(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Cli> {
+    let SearchOnlyCli {
+        project_path,
+        verbose,
+        stdio,
+        memory_report,
+        command,
+    } = SearchOnlyCli::try_parse_from(args).ok()?;
+    let SearchOnlyCommand::Search {
+        query,
+        top_k,
+        rerank,
+    } = command?;
+    Some(Cli {
+        project_path,
+        verbose,
+        stdio,
+        memory_report,
+        command: Some(Commands::Search {
+            query,
+            top_k,
+            rerank,
+        }),
+    })
+}
+
+fn is_search_command_token(arg: &OsStr) -> bool {
+    arg == SEARCH_COMMAND_NAME || arg == SEARCH_COMMAND_ALIAS
+}
+
 fn parse_cli_or_exit() -> Cli {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let second = args.next();
     let cli = if args.next().is_none()
         && let Some(cli) = canonical_stdio_cli(first.as_deref(), second.as_deref())
+    {
+        Ok(cli)
+    } else if std::env::args_os()
+        .skip(1)
+        .any(|arg| is_search_command_token(&arg))
+        && let Some(cli) = parse_search_only(std::env::args_os())
     {
         Ok(cli)
     } else {
