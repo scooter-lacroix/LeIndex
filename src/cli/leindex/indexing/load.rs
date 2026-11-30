@@ -53,7 +53,7 @@ impl LeIndex {
                 let parallel_restore = !pdg_only
                     && materialized
                         .as_ref()
-                        .is_none_or(|search| search.sparse_tfidf.is_none());
+                        .is_none_or(|search| search.native_tfidf.is_none());
                 let restoring = parallel_restore.then(|| {
                     let path = artifact_path.clone();
                     let ready = materialized.take();
@@ -173,12 +173,17 @@ impl LeIndex {
     /// the result against the graph afterwards.
     fn load_snapshot_engine(
         artifact_path: &std::path::Path,
-        materialized: Option<MaterializedSearch>,
+        mut materialized: Option<MaterializedSearch>,
     ) -> PreparedEngine {
-        let persisted_embedder =
-            index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
+        let persisted_embedder = match materialized
+            .as_mut()
+            .and_then(|search| search.native_tfidf.as_mut())
+        {
+            Some(native) => native.embedder.take(),
+            None => index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
                 .ok()
-                .flatten();
+                .flatten(),
+        };
         // Bind the snapshot so the restore below reads one consistent config
         // even if a reload lands mid-operation.
         let config = crate::config::LeIndexConfig::load_cached();
@@ -201,12 +206,16 @@ impl LeIndex {
         materialized: Option<MaterializedSearch>,
     ) -> Option<RestoredEngine> {
         let (snapshot, sparse_tfidf) = match materialized {
-            Some(search) => (search.snapshot, search.sparse_tfidf),
+            Some(search) => (
+                search.snapshot,
+                search.native_tfidf.map(|native| native.rows),
+            ),
             None => (
                 index_builder::try_load_search_snapshot_from_storage(artifact_path)?,
                 None,
             ),
         };
+        let native_tfidf = sparse_tfidf.is_some();
         let tfidf_rows: Arc<dyn PersistedVectorRows> = match sparse_tfidf {
             Some(rows) => Arc::new(rows),
             None => Arc::new(index_builder::try_load_mmap_embeddings_from_storage(
@@ -216,11 +225,19 @@ impl LeIndex {
         persisted_embedder?;
 
         #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
-        let neural_mmap =
+        // Native rows only come from a private temp directory with no
+        // optional vector sidecars; legacy and compatibility restore still
+        // discover and validate all their configured layers.
+        let neural_mmap = if native_tfidf {
+            None
+        } else {
             index_builder::try_load_neural_mmap_embeddings_from_storage(artifact_path)
-                .map(std::sync::Arc::new);
+                .map(std::sync::Arc::new)
+        };
         #[cfg(not(any(feature = "onnx", feature = "remote-embeddings")))]
         let neural_mmap: Option<std::sync::Arc<crate::search::vector::MmapEmbeddingIndex>> = None;
+        #[cfg(not(any(feature = "onnx", feature = "remote-embeddings")))]
+        let _ = config;
 
         // MRL sidecar tiers are independent stores, NOT a projection of the
         // canonical file: under a fixed sub-native Matryoshka policy every row is
@@ -240,8 +257,9 @@ impl LeIndex {
         #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
         let neural_tier_mmaps: Vec<
             std::sync::Arc<crate::search::vector::MmapEmbeddingIndex>,
-        > = if config.indexing.embeddings.effective_matryoshka()
-            == crate::config::MatryoshkaSetting::Off
+        > = if native_tfidf
+            || config.indexing.embeddings.effective_matryoshka()
+                == crate::config::MatryoshkaSetting::Off
         {
             Vec::new()
         } else {
@@ -263,10 +281,14 @@ impl LeIndex {
         // Fragment layer (Task 5, invariant 8): thread the fragment mmap + id
         // list into the restore call. `fragment_layer_is_valid` rejects stale
         // roots, so a mismatched artifact can never poison the node-level path.
-        let (fragment_mmap, fragment_ids, fragment_store) = Self::load_validated_fragment_layer(
-            artifact_path,
-            snapshot.fragment_root_hash.as_deref(),
-        );
+        let (fragment_mmap, fragment_ids, fragment_store) = if native_tfidf {
+            (None, None, Ok(None))
+        } else {
+            Self::load_validated_fragment_layer(
+                artifact_path,
+                snapshot.fragment_root_hash.as_deref(),
+            )
+        };
 
         let (pdg_nodes, pdg_edges, pdg_fingerprint) = (
             snapshot.pdg_nodes,
@@ -274,24 +296,10 @@ impl LeIndex {
             snapshot.pdg_fingerprint.clone(),
         );
         let mut engine = Self::configured_search_engine();
-        // B1.6: node embeddings carry whatever dimension the generation that
-        // wrote them used (remote override/measured, or the local model's
-        // 1024 after a pre-success local fallback). Validate against the
-        // PERSISTED neural mmap header so a generation is never rejected for
-        // disagreeing with today's config; config only applies when nothing
-        // is persisted.
-        #[cfg(feature = "remote-embeddings")]
-        let configured_neural_dim = config
-            .indexing
-            .embeddings
-            .resolved_remote()
-            .and_then(|remote| remote.remote_dimension);
-        #[cfg(not(feature = "remote-embeddings"))]
-        let configured_neural_dim = None;
-        let expected_neural_dim = neural_mmap
-            .as_ref()
-            .map(|mmap| mmap.dimension() as usize)
-            .or(configured_neural_dim);
+        // A canonical neural mmap supplies its own measure of width. With
+        // no canonical mmap there is no dimension to verify here; tiers are
+        // validated separately.
+        let expected_neural_dim = neural_mmap.as_ref().map(|mmap| mmap.dimension() as usize);
         match engine.restore_from_search_snapshot(
             snapshot,
             tfidf_rows,
@@ -1039,7 +1047,7 @@ mod tests {
             &config,
             Some(MaterializedSearch {
                 snapshot: search,
-                sparse_tfidf: None,
+                native_tfidf: None,
             }),
         )
         .expect("validated metadata is already in memory; no marker read is needed");

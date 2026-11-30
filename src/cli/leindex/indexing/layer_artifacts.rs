@@ -7,8 +7,8 @@
 //! metadata is decoded once here, then passed to the same restore and
 //! freshness checks as the mutable-root path:
 //!
-//! - `Search` / `Embedder` layers are the verbatim `search_snapshot.bin` /
-//!   `tfidf_embedder.bin` bytes.
+//! - `Search` / `Embedder` layers hold the verbatim legacy file payloads;
+//!   lexical-only restore decodes both directly without writing those files.
 //! - `Tfidf` is sparse `(doc, term, value)` keyed by the Pdg layer's node
 //!   order. A lexical-only generation keeps those rows mapped directly;
 //!   compatibility restore densifies them into the `LIEE` matrix.
@@ -21,12 +21,13 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
+use crate::cli::index_builder::{TfIdfEmbedder, decode_search_snapshot};
 use crate::search::search::{
     DEFAULT_EMBEDDING_DIMENSION, SearchSnapshot, SparseTfidfRows, tfidf_doc_ranges,
 };
 use crate::search::vector::{MmapError, write_mmap_embedding_rows};
 use crate::storage::generation::migrate::{FRAGMENT_BUNDLE_FILES, decode_fragment_bundle};
-use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader, TfidfReader};
+use crate::storage::generation::{GenerationSnapshot, LayerKind, TfidfReader};
 
 /// Written last: its presence means the materialization completed.
 const COMPLETION_MARKER: &str = "search_snapshot.bin";
@@ -35,7 +36,12 @@ const COMPLETION_MARKER: &str = "search_snapshot.bin";
 /// vector rows; dense/neural/fragment compatibility files remain on disk.
 pub(super) struct MaterializedSearch {
     pub(super) snapshot: SearchSnapshot,
-    pub(super) sparse_tfidf: Option<SparseTfidfRows>,
+    pub(super) native_tfidf: Option<NativeTfidf>,
+}
+
+pub(super) struct NativeTfidf {
+    pub(super) rows: SparseTfidfRows,
+    pub(super) embedder: Option<TfIdfEmbedder>,
 }
 
 /// Materialize compatibility files in [`GenerationSnapshot::artifact_dir`]
@@ -44,33 +50,22 @@ pub(super) struct MaterializedSearch {
 pub(super) fn materialize_search_artifacts(
     snapshot: &mut GenerationSnapshot,
 ) -> Result<Option<MaterializedSearch>> {
-    let dir = snapshot.artifact_dir().to_path_buf();
+    if use_native_tfidf(snapshot) {
+        return decode_native_search(snapshot);
+    }
+    let dir = snapshot.artifact_dir();
     let (Some(search), Some(embedder)) = (
         snapshot.layer_bytes(LayerKind::Search)?,
         snapshot.layer_bytes(LayerKind::Embedder)?,
     ) else {
         return Ok(None);
     };
-    let parsed: SearchSnapshot =
-        bincode::deserialize(&search).context("decode Search layer snapshot")?;
-    let pdg = snapshot
-        .pdg()
-        .context("generation has no Pdg layer to key the vector layers by")?;
-    let node_ids = pdg_node_ids(pdg)?;
-
-    let sparse_rows = if use_native_tfidf(snapshot) {
-        let (reader, lease) = snapshot
-            .take_tfidf_layer()
-            .context("generation has no Tfidf layer")?;
-        let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
-        Some(SparseTfidfRows::new(reader, lease, &node_ids, ids).map_err(anyhow::Error::msg)?)
-    } else {
-        write_tfidf_matrix(snapshot, &parsed, &node_ids, &dir)?;
-        #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
-        write_neural_matrix(snapshot, &node_ids, &dir)?;
-        write_fragment_files(snapshot, &dir)?;
-        None
-    };
+    let parsed = decode_search_snapshot(&search).context("decode Search layer snapshot")?;
+    let node_ids = pdg_node_ids(snapshot)?;
+    write_tfidf_matrix(snapshot, &parsed, &node_ids, dir)?;
+    #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
+    write_neural_matrix(snapshot, &node_ids, dir)?;
+    write_fragment_files(snapshot, dir)?;
     std::fs::write(dir.join("tfidf_embedder.bin"), embedder).context("write Embedder layer")?;
     std::fs::write(dir.join(COMPLETION_MARKER), search).context("write Search layer")?;
     info!(
@@ -80,7 +75,32 @@ pub(super) fn materialize_search_artifacts(
     );
     Ok(Some(MaterializedSearch {
         snapshot: parsed,
-        sparse_tfidf: sparse_rows,
+        native_tfidf: None,
+    }))
+}
+
+fn decode_native_search(snapshot: &mut GenerationSnapshot) -> Result<Option<MaterializedSearch>> {
+    let (Some(parsed), Some(embedder)) = (
+        snapshot.with_layer_payload(LayerKind::Search, decode_search_snapshot)?,
+        snapshot.with_layer_payload(LayerKind::Embedder, TfIdfEmbedder::decode_persisted)?,
+    ) else {
+        return Ok(None);
+    };
+    let parsed = parsed.context("decode Search layer snapshot")?;
+    let (reader, lease) = snapshot
+        .take_tfidf_layer()
+        .context("generation has no Tfidf layer")?;
+    let node_ids = pdg_node_ids(snapshot)?;
+    let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
+    let rows = SparseTfidfRows::new(reader, lease, &node_ids, ids).map_err(anyhow::Error::msg)?;
+    Ok(Some(MaterializedSearch {
+        snapshot: parsed,
+        // Like the legacy file loader, an invalid embedder falls through to
+        // rebuilding the lexical engine from the graph.
+        native_tfidf: Some(NativeTfidf {
+            rows,
+            embedder: embedder.ok().flatten(),
+        }),
     }))
 }
 
@@ -92,7 +112,10 @@ fn use_native_tfidf(snapshot: &GenerationSnapshot) -> bool {
 
 /// Node id strings in layer order: the vector layers address documents by the
 /// position of the node in the (id-sorted) Pdg layer.
-fn pdg_node_ids(pdg: &PdgReader) -> Result<Vec<String>> {
+fn pdg_node_ids(snapshot: &GenerationSnapshot) -> Result<Vec<String>> {
+    let pdg = snapshot
+        .pdg()
+        .context("generation has no Pdg layer to key the vector layers by")?;
     (0..pdg.num_nodes())
         .map(|index| {
             let node = pdg.node_full(index)?;

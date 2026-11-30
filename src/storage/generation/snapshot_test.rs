@@ -309,3 +309,75 @@ fn test_hydration_releases_mappings_but_keeps_generation_pinned() {
         assert_eq!(released.refcount(&hash), 0);
     }
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_borrowed_layer_payload_is_optional_and_checks_the_requested_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join(".leindex");
+    std::fs::create_dir(&storage).unwrap();
+    let catalog = storage.join("leindex.db");
+    write_catalog(&catalog);
+    let manifest = publish_generation(&storage, &catalog, 1);
+    let snapshot = GenerationSnapshot::open_for_hydration(&storage, true).unwrap();
+
+    assert!(
+        snapshot
+            .with_layer_payload(LayerKind::Search, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        snapshot
+            .with_layer_payload(LayerKind::Db, |payload| payload
+                .starts_with(b"SQLite format 3\0"))
+            .unwrap(),
+        Some(true)
+    );
+
+    // A valid frame elsewhere is not the content selected by this manifest.
+    let cas = CasStore::open(storage.join("cas")).unwrap();
+    let db_path = cas.blob_path(&manifest.layers[&LayerKind::Db]);
+    std::fs::write(
+        db_path,
+        crate::storage::cas::blob::encode_blob(b"another valid payload"),
+    )
+    .unwrap();
+    assert!(
+        snapshot
+            .with_layer_payload(LayerKind::Db, |_| panic!("incorrect address was decoded"))
+            .is_err()
+    );
+}
+
+#[test]
+fn test_db_layer_materialization_rejects_invalid_and_mismatched_payloads() {
+    use crate::storage::cas::{BadBlob, CasError};
+    use crate::storage::generation::SnapshotError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join(".leindex");
+    std::fs::create_dir(&storage).unwrap();
+    let catalog = storage.join("leindex.db");
+    write_catalog(&catalog);
+    let manifest = publish_generation(&storage, &catalog, 1);
+    let cas = CasStore::open(storage.join("cas")).unwrap();
+    let path = cas.blob_path(&manifest.layers[&LayerKind::Db]);
+
+    std::fs::write(&path, []).unwrap();
+    assert!(matches!(
+        GenerationSnapshot::open(&storage),
+        Err(SnapshotError::Cas(CasError::BadBlob(
+            BadBlob::Truncated { .. }
+        )))
+    ));
+    std::fs::write(
+        path,
+        crate::storage::cas::blob::encode_blob(b"another valid payload"),
+    )
+    .unwrap();
+    assert!(matches!(
+        GenerationSnapshot::open(&storage),
+        Err(SnapshotError::Cas(CasError::BadBlob(BadBlob::HashMismatch)))
+    ));
+}

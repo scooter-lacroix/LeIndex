@@ -302,6 +302,81 @@ fn test_read_path_serves_published_generation() {
     }
 }
 
+#[test]
+fn test_legacy_pdg_generation_falls_back_to_the_published_catalog() {
+    let _guard = lock_flag_tests();
+    let _reset = crate::feature_flags::FlagOverrideReset;
+    set_flag_override_for_test(FeatureFlag::GenerationReaders, true);
+    set_flag_override_for_test(FeatureFlag::NeuralSearch, false);
+    set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn legacy_catalog_symbol() {}\n",
+    )
+    .unwrap();
+    let index = LeIndex::new(dir.path()).unwrap();
+    let storage_root = index.storage_path().to_path_buf();
+    index
+        .storage
+        .conn()
+        .execute(
+            "INSERT INTO intel_nodes (project_id, node_id, file_path, symbol_name, qualified_name,
+         language, node_type, complexity, content_hash, byte_range_start, byte_range_end,
+         created_at, updated_at)
+         VALUES (?1, 'src/lib.rs:legacy_catalog_symbol', 'src/lib.rs', 'legacy_catalog_symbol',
+          'legacy_catalog_symbol', 'rust', 'function', 1, 'hash', 0, 33, 0, 0)",
+            rusqlite::params![index.project_id],
+        )
+        .unwrap();
+    let symbols = encode_symbols_layer(index.storage.conn()).unwrap();
+    drop(index);
+
+    let cas = Arc::new(Mutex::new(
+        CasStore::open(storage_root.join("cas")).unwrap(),
+    ));
+    let mut writer = GenerationWriter::new(&storage_root, cas);
+    // A valid empty positional v1 layer must hydrate the graph via SQL.
+    let mut pdg = b"LIDX-PDG1".to_vec();
+    pdg.extend([1, 0, 0, 0]);
+    pdg.extend([0; 16]); // node, edge, string counts and string-region length
+    pdg.extend(blake3::hash(&[]).as_bytes());
+    let live_catalog = storage_root.join("leindex.db");
+    let db = vacuum_bytes(&live_catalog).unwrap();
+    for (kind, payload) in [
+        (LayerKind::Db, db),
+        (LayerKind::Pdg, pdg),
+        (LayerKind::Tfidf, encode_empty_tfidf()),
+        (LayerKind::Neural, encode_empty_neural()),
+        (LayerKind::Symbols, symbols),
+    ] {
+        writer.stage(kind, &payload).unwrap();
+    }
+    writer.publish(1).unwrap();
+    Connection::open(live_catalog)
+        .unwrap()
+        .execute("DELETE FROM intel_nodes", [])
+        .unwrap();
+
+    let mut restored = hydrate_generation_instance(dir.path());
+    assert!(
+        restored
+            .pdg()
+            .unwrap()
+            .find_by_name("legacy_catalog_symbol")
+            .is_some()
+    );
+    let hits = restored
+        .search(
+            "legacy_catalog_symbol",
+            10,
+            Some(crate::search::ranking::QueryType::Exact),
+        )
+        .unwrap();
+    assert_eq!(hits[0].symbol_name, "legacy_catalog_symbol");
+}
+
 /// D4 parity: the published Pdg layer is the authoritative graph (the SQL
 /// catalog no longer holds graph rows after the D5 write flip). The flag-gated
 /// read path must hydrate exactly the graph the pipeline published.
@@ -421,18 +496,30 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
         "search must be restored from the generation layers, not rebuilt"
     );
 
+    let artifact_dir = from_layers
+        .generation_snapshot
+        .as_ref()
+        .unwrap()
+        .artifact_dir();
+    for artifact in [
+        "embeddings.bin",
+        "search_snapshot.bin",
+        "tfidf_embedder.bin",
+    ] {
+        assert!(
+            !artifact_dir.join(artifact).exists(),
+            "native hydrate wrote {artifact}"
+        );
+    }
+
+    publish_generation_with_invalid_embedder(&storage_root, 2);
+    let mut from_invalid_embedder = hydrate_generation_instance(dir.path());
     assert!(
-        !from_layers
-            .generation_snapshot
-            .as_ref()
-            .unwrap()
-            .artifact_dir()
-            .join("embeddings.bin")
-            .exists(),
-        "native TF-IDF hydration must not materialize a dense matrix",
+        !from_invalid_embedder.search_engine().is_mmap_backed(),
+        "a malformed native embedder must rebuild from the graph"
     );
 
-    publish_live_generation(&storage_root, 2);
+    publish_live_generation(&storage_root, 3);
     let mut from_rebuild = hydrate_generation_instance(dir.path());
     assert!(
         !from_rebuild.search_engine().is_mmap_backed(),
@@ -445,6 +532,9 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
         let rebuilt = from_rebuild
             .search(query, 10, None)
             .expect("rebuild search");
+        let malformed = from_invalid_embedder
+            .search(query, 10, None)
+            .expect("invalid embedder rebuild search");
         let project = |results: &[crate::search::search::SearchResult]| {
             results
                 .iter()
@@ -456,9 +546,32 @@ fn assert_layer_search_hydration_matches_graph_rebuild() {
             project(&rebuilt),
             "layer-restored search diverged from graph rebuild for {query:?}"
         );
+        assert_eq!(
+            project(&layered),
+            project(&malformed),
+            "invalid native embedder changed graph rebuild results for {query:?}"
+        );
         compared += layered.len();
     }
     assert!(compared > 0, "the comparison must cover real hits");
+}
+
+fn publish_generation_with_invalid_embedder(storage: &std::path::Path, generation: u64) {
+    let source = GenerationSnapshot::open(storage).expect("read valid generation");
+    let cas = Arc::new(Mutex::new(CasStore::open(storage.join("cas")).unwrap()));
+    let mut writer = GenerationWriter::new(storage, cas);
+    for &kind in source.manifest().layers.keys() {
+        let payload = source.layer_bytes(kind).unwrap().unwrap();
+        let bytes = if kind == LayerKind::Embedder {
+            b"invalid"
+        } else {
+            payload.as_slice()
+        };
+        writer.stage(kind, bytes).expect("stage fixture layer");
+    }
+    writer
+        .publish(generation)
+        .expect("publish fixture generation");
 }
 
 /// No-stall test: a search fired mid-index returns immediately by serving the

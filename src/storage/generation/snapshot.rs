@@ -198,13 +198,18 @@ impl GenerationSnapshot {
                 .ok_or(SnapshotError::MissingDbLayer {
                     generation: manifest.generation,
                 })?;
-        let db_bytes = {
-            let store = cas.lock().expect("cas store mutex poisoned");
-            store.get(&db_hash)?
-        };
         let db_tempdir = tempfile::tempdir()?;
         let db_path = db_tempdir.path().join("leindex.db");
-        fs::write(&db_path, &db_bytes)?;
+        let db_blob = cas
+            .lock()
+            .expect("cas store mutex poisoned")
+            .blob_path(&db_hash);
+        // Write directly from the verified CAS map, dropping it before
+        // opening graph/vector layers so the decoded DB buffer never overlaps.
+        super::reader::with_verified_blob_payload(&db_blob, &db_hash, |payload| {
+            fs::write(&db_path, payload)
+        })
+        .map_err(db_blob_error)??;
 
         // Mmap layers: open the readers directly on the CAS blob files so no
         // payload bytes are copied into heap.
@@ -330,6 +335,28 @@ impl GenerationSnapshot {
         self.symbols.as_ref()
     }
 
+    /// Borrow a verified payload from its pinned CAS file for decoding.
+    /// No payload view escapes the closure, so the mapping is released
+    /// immediately on return. Like layer_bytes, absent layers are optional.
+    #[cfg(feature = "cli")]
+    pub(crate) fn with_layer_payload<T>(
+        &self,
+        kind: LayerKind,
+        visit: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, SnapshotError> {
+        let Some(hash) = self.manifest.layers.get(&kind) else {
+            return Ok(None);
+        };
+        let path = self
+            ._cas
+            .lock()
+            .expect("cas store mutex poisoned")
+            .blob_path(hash);
+        Ok(Some(super::reader::with_verified_blob_payload(
+            &path, hash, visit,
+        )?))
+    }
+
     /// The decoded payload of `kind`'s CAS blob, or `None` when the manifest
     /// does not list the layer (optional layers are absent on older stores).
     pub fn layer_bytes(&self, kind: LayerKind) -> Result<Option<Vec<u8>>, SnapshotError> {
@@ -338,6 +365,20 @@ impl GenerationSnapshot {
         };
         let store = self._cas.lock().expect("cas store mutex poisoned");
         Ok(Some(store.get(hash)?))
+    }
+}
+
+fn db_blob_error(error: super::reader::ReaderError) -> SnapshotError {
+    use super::reader::ReaderError;
+    use crate::storage::cas::CasError;
+
+    match error {
+        ReaderError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            CasError::NotFound.into()
+        }
+        ReaderError::Io(error) => CasError::Io(error).into(),
+        ReaderError::BadBlob(error) => CasError::BadBlob(error).into(),
+        other => other.into(),
     }
 }
 

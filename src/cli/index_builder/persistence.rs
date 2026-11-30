@@ -160,6 +160,11 @@ pub(crate) fn persist_search_snapshot(
     Ok(())
 }
 
+/// Decode the search metadata shared by persisted files and leased layers.
+pub(crate) fn decode_search_snapshot(bytes: &[u8]) -> Result<SearchSnapshot> {
+    bincode::deserialize(bytes).context("Failed to deserialize search snapshot")
+}
+
 /// Try to load search metadata from an explicit storage directory.
 pub(crate) fn try_load_search_snapshot_from_storage(storage_path: &Path) -> Option<SearchSnapshot> {
     let path = storage_path.join("search_snapshot.bin");
@@ -169,10 +174,8 @@ pub(crate) fn try_load_search_snapshot_from_storage(storage_path: &Path) -> Opti
 
     match std::fs::read(&path)
         .with_context(|| format!("Failed to read search snapshot: {}", path.display()))
-        .and_then(|bytes| {
-            bincode::deserialize::<SearchSnapshot>(&bytes)
-                .context("Failed to deserialize search snapshot")
-        }) {
+        .and_then(|bytes| decode_search_snapshot(&bytes))
+    {
         Ok(snapshot) => {
             info!(
                 count = snapshot.indexed_nodes,
