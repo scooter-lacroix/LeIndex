@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 struct GitFixture {
     temp: TempDir,
+    committed_source_files: usize,
 }
 
 impl GitFixture {
@@ -79,31 +80,53 @@ impl GitFixture {
                 .expect("run git for fixture");
             assert!(output.status.success(), "git {:?} failed", args);
         }
+        fs::write(temp.path().join(".git/info/exclude"), ".leindex/\n")
+            .expect("ignore generated index artifacts");
 
-        if ignored_files > 0 {
-            for source_file in 1..=5 {
-                let path = temp
-                    .path()
-                    .join("src")
-                    .join(format!("dir_{}", source_file % 200))
-                    .join(format!("module_{source_file}.rs"));
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .expect("open tracked change")
-                    .write_all(b"// tracked modification\n")
-                    .expect("write tracked change");
-            }
-            for source_file in 0..5 {
-                fs::write(
-                    temp.path().join(format!("src/untracked_{source_file}.rs")),
-                    "pub fn untracked_benchmark_marker() {}\n",
-                )
-                .expect("write untracked source");
-            }
+        Self {
+            temp,
+            committed_source_files,
         }
+    }
 
-        Self { temp }
+    fn assert_clean(&self) {
+        let output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(self.temp.path())
+            .output()
+            .expect("check benchmark worktree");
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "clean Git status benchmark has a dirty fixture: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn add_live_changes(&self) {
+        for source_file in 1..self.committed_source_files.min(6) {
+            let path = self
+                .temp
+                .path()
+                .join("src")
+                .join(format!("dir_{}", source_file % 200))
+                .join(format!("module_{source_file}.rs"));
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .expect("open tracked change")
+                .write_all(b"// tracked modification\n")
+                .expect("write tracked change");
+        }
+        for source_file in 0..5 {
+            fs::write(
+                self.temp
+                    .path()
+                    .join(format!("src/untracked_{source_file}.rs")),
+                "pub fn untracked_benchmark_marker() {}\n",
+            )
+            .expect("write untracked source");
+        }
     }
 
     fn project_path(&self) -> String {
@@ -203,6 +226,7 @@ fn run_performance_gate() {
     runtime
         .block_on(warm_registry.index_project(Some(&project_path), true))
         .expect("build completed lexical/PDG generation");
+    fixture.assert_clean();
 
     let mut metrics = BTreeMap::new();
 
@@ -250,6 +274,12 @@ fn run_performance_gate() {
         counter_snapshot(),
     );
     metrics.insert("git_status_cold".to_string(), cold_status_metric);
+
+    // Search verifies real filesystem changes made after the index was
+    // published. Keep them out of the explicitly clean Git status samples.
+    if ignored_files > 0 {
+        fixture.add_live_changes();
+    }
 
     let before = counter_snapshot();
     let before_rss = current_rss_bytes();
@@ -418,9 +448,11 @@ fn call(
         "params": { "name": tool_name, "arguments": arguments }
     }))
     .expect("build tool request");
-    runtime
+    let response = runtime
         .block_on(handle_tool_call(registry, &all_tool_handlers(), &request))
-        .expect("MCP tool response")
+        .expect("MCP tool response");
+    assert_eq!(response["isError"], false, "{tool_name}: {response}");
+    response
 }
 
 fn mcp_tool_latency(c: &mut Criterion) {
