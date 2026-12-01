@@ -187,31 +187,14 @@ pub fn build_index(
 /// no cached result to invalidate.
 pub fn invalidate_freshness(_root: &Path) {}
 
+#[path = "engine_freshness.rs"]
+mod freshness;
+use freshness::dirty_inventory;
+pub(crate) use freshness::identity_changed;
+
 /// Relative paths that are new, or differ in identity from the index.
-/// Read the live inventory on each request: neither a recent query nor an
-/// edit made outside LeIndex can establish that the tree is still unchanged.
 pub fn dirty_files(root: &Path, index: &TextIndex) -> Arc<Vec<String>> {
-    let rels = list_files(root, MAX_INDEX_FILES * 2, None);
-    Arc::new(pool().install(|| {
-        rels.into_par_iter()
-            .filter(|rel| {
-                let Some(known) = index.id_of(rel).and_then(|id| index.file(id)) else {
-                    return true; // never indexed
-                };
-                let path = root.join(rel);
-                std::fs::metadata(&path).is_ok_and(|meta| {
-                    // ctime/ino distinguish same-size, mtime-preserving edits.
-                    identity(&path, &meta)
-                        != FileIdentity {
-                            size: known.size,
-                            mtime_ns: known.mtime_ns,
-                            ctime_ns: known.ctime_ns,
-                            ino: known.ino,
-                        }
-                })
-            })
-            .collect()
-    }))
+    Arc::new(dirty_inventory(root, index, &FileFilter::default(), None).0)
 }
 
 // ── Query ────────────────────────────────────────────────────────────────────
@@ -589,18 +572,17 @@ fn root_candidates(
                 add(id, &mut set);
             }
         }
-        let dirty = dirty_files(&spec.root, index);
+        let (dirty, cut) = dirty_inventory(&spec.root, index, &spec.filter, deadline);
+        truncation = cut;
         stats.dirty += dirty.len();
-        for rel in dirty.iter() {
-            set.insert(
-                rel.clone(),
-                Candidate {
-                    rel: rel.clone(),
-                    abs: spec.root.join(rel),
-                    id: index.id_of(rel),
-                    dirty: true,
-                },
-            );
+        for rel in dirty {
+            let candidate = Candidate {
+                abs: spec.root.join(&rel),
+                id: index.id_of(&rel),
+                rel: rel.clone(),
+                dirty: true,
+            };
+            set.insert(rel, candidate);
         }
     } else {
         let (rels, trunc) = list_files_reporting(&spec.root, 1_000_000, deadline);
