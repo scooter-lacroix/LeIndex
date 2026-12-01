@@ -212,6 +212,54 @@ fn bench_env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+fn assert_live_tracked_edit(
+    runtime: &Runtime,
+    registry: &Arc<ProjectRegistry>,
+    project_path: &str,
+    source_path: &str,
+) {
+    const MARKER: &str = "LEINDEX_POST_INDEX_EDIT_MARKER";
+    let search = || -> Value {
+        let response = call(
+            runtime,
+            registry,
+            "leindex.text-search",
+            json!({
+                "project_path": project_path,
+                "query": MARKER,
+                "scope": source_path,
+                "allow_partial": false,
+                "tier": "l2",
+            }),
+        );
+        serde_json::from_str(
+            response["content"][0]["text"]
+                .as_str()
+                .expect("live edit search response text"),
+        )
+        .expect("decode live edit search response")
+    };
+
+    let before = search();
+    assert_eq!(before["roots"][0]["indexed"], true, "{before}");
+    assert_eq!(before["complete"], true, "{before}");
+    assert_eq!(before["total_matches"], 0, "{before}");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source_path)
+            .expect("open tracked lib.rs fixture"),
+        "// {MARKER}"
+    )
+    .expect("append marker after indexing");
+    let after = search();
+    assert_eq!(after["roots"][0]["indexed"], true, "{after}");
+    assert_eq!(after["complete"], true, "{after}");
+    assert_eq!(after["total_matches"], 1, "{after}");
+    assert_eq!(after["files"][0]["file"], "src/lib.rs", "{after}");
+    assert_eq!(after["files"][0]["hits"][0]["line"], 2, "{after}");
+}
+
 fn run_performance_gate() {
     let source_files = bench_env_usize("LEINDEX_PERF_SOURCE_FILES", 20_000);
     let ignored_files = bench_env_usize("LEINDEX_PERF_IGNORED_FILES", 20_000);
@@ -275,8 +323,8 @@ fn run_performance_gate() {
     );
     metrics.insert("git_status_cold".to_string(), cold_status_metric);
 
-    // Search verifies real filesystem changes made after the index was
-    // published. Keep them out of the explicitly clean Git status samples.
+    // Measure search amid post-index churn without dirtying the clean
+    // Git status samples. Freshness is asserted separately after timing.
     if ignored_files > 0 {
         fixture.add_live_changes();
     }
@@ -346,6 +394,10 @@ fn run_performance_gate() {
         counter_snapshot(),
     );
     metrics.insert("tfidf_semantic".to_string(), semantic_metric);
+
+    // src/lib.rs is tracked at every fixture size. Verify the same warm
+    // registry sees the new line without affecting latency or RSS samples.
+    assert_live_tracked_edit(&runtime, &warm_registry, &project_path, &source_path);
 
     let report = PerfReport {
         fixture_source_files: source_files,
