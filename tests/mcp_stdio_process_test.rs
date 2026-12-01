@@ -136,6 +136,50 @@ impl Drop for Server {
     }
 }
 
+/// VAL-CROSS-007: the CI-scaled idle soak samples an initialized MCP server,
+/// not the test runner or its other concurrent test threads.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_scenario_14_idle_soak_no_resource_growth() {
+    fn memory_kib(pid: u32) -> (u64, u64) {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+            .expect("read the running MCP server's memory accounting");
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("server memory accounting missing {name}"))
+        };
+        (field("Rss:"), field("Swap:"))
+    }
+
+    let project = tempfile::tempdir().expect("idle project");
+    let home = tempfile::tempdir().expect("isolated LeIndex home");
+    let mut server = Server::start(project.path(), home.path());
+    let reply = server.call("ping", json!({}));
+    assert!(reply["result"].is_object(), "server not ready: {reply}");
+
+    let pid = server.child.id();
+    let (rss_before, swap_before) = memory_kib(pid);
+    std::thread::sleep(Duration::from_millis(100));
+    let (rss_after, swap_after) = memory_kib(pid);
+    assert!(
+        rss_before > 0 && rss_after > 0,
+        "both samples must represent a running server"
+    );
+    let rss_delta = rss_after.abs_diff(rss_before);
+    assert!(
+        rss_delta < 1024,
+        "server RSS delta during idle should be <1 MiB, got {rss_delta} KiB"
+    );
+    assert!(
+        swap_after <= swap_before,
+        "server swap increased from {swap_before} to {swap_after} KiB during idle"
+    );
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn test_stdio_holds_project_lock_until_eof() {

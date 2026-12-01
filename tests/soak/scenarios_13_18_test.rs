@@ -2,7 +2,7 @@
 //!
 //! Scenarios tested here:
 //! 13. 100 reindexes no monotonic RSS/swap growth (scaled-down: 20 iters)
-//! 14. Idle soak (timeout-scaled variant for 1h/24h)
+//! 14. Idle soak (CI-scaled variant in mcp_stdio_process_test.rs)
 //! 15. CPU-only provider (embed worker config path)
 //! 16. MIGraphX provider (config path — no GPU required)
 //! 17. CUDA provider (config path — no GPU required)
@@ -118,60 +118,6 @@ fn test_scenario_13_100_reindex_no_monotonic_growth() {
 
     let current = read_current_generation(dir.path()).expect("read CURRENT");
     assert_eq!(current, ITERATIONS as u64);
-}
-
-// ============================================================================
-// Scenario 14: Idle soak (timeout-scaled variant)
-// VAL-CROSS-007: 24h idle with zero resource growth (scaled to seconds in CI)
-// ============================================================================
-
-#[test]
-fn test_scenario_14_idle_soak_no_resource_growth() {
-    // The full test requires 1h/24h idle. In CI we run a timeout-scaled
-    // variant: verify that a short idle period does not produce resource
-    // growth, and that idle exit mechanisms exist.
-
-    let (result, telemetry) = run_with_telemetry("14_idle_soak_no_growth", 14, || {
-        // Verify the daemon idle timeout infrastructure exists and is
-        // configurable. The WS3 daemon supports --idle-timeout-secs.
-        let daemon_spawn_src =
-            std::fs::read_to_string("src/cli/daemon/spawn.rs").unwrap_or_default();
-        assert!(
-            daemon_spawn_src.contains("idle-timeout-secs") || daemon_spawn_src.contains("idle"),
-            "daemon must support idle timeout configuration"
-        );
-
-        // Verify the embed worker idle timeout infrastructure.
-        let embed_src = std::fs::read_to_string("src/embed/worker_main.rs").unwrap_or_default();
-        assert!(
-            embed_src.contains("idle"),
-            "embed worker must support idle timeout"
-        );
-
-        // Sample resource usage before and after a short sleep.
-        let before = capture_sample();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let after = capture_sample();
-
-        // RSS delta should be negligible during idle.
-        let rss_delta = (after.rss_kib as i64) - (before.rss_kib as i64);
-        assert!(
-            rss_delta.abs() < 1024,
-            "RSS delta during idle should be <1 MiB, got {rss_delta:+} KiB"
-        );
-
-        // Swap should not increase during idle.
-        let swap_delta = (after.swap_kib as i64) - (before.swap_kib as i64);
-        assert!(
-            swap_delta <= 0,
-            "Swap must not increase during idle, got {swap_delta:+} KiB"
-        );
-
-        Ok::<(), Box<dyn std::error::Error>>(())
-    });
-
-    result.expect("scenario 14 correctness");
-    println!("{}", telemetry.summary());
 }
 
 // ============================================================================
