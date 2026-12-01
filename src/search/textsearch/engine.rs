@@ -19,8 +19,8 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 /// Files larger than this are not trigram-indexed (they are always scanned).
 pub const MAX_INDEXED_FILE_BYTES: u64 = 1 << 20;
@@ -183,86 +183,35 @@ pub fn build_index(
 
 // ── Freshness ────────────────────────────────────────────────────────────────
 
-type DirtyCache = Mutex<HashMap<PathBuf, DirtyEntry>>;
+/// Retained for library callers. Freshness is request-local, so there is
+/// no cached result to invalidate.
+pub fn invalidate_freshness(_root: &Path) {}
 
-struct DirtyEntry {
-    at: Instant,
-    /// How long computing it took: cheap checks are never cached, so a file
-    /// saved a moment ago is always seen.
-    cost: Duration,
-    files: Arc<Vec<String>>,
-}
-
-/// Reuse a freshness result only if computing it was this slow...
-const DIRTY_CACHE_MIN_COST: Duration = Duration::from_millis(50);
-/// ...and it is at most this old (coalesces bursts on very large trees).
-const DIRTY_CACHE_TTL: Duration = Duration::from_millis(500);
-
-fn dirty_cache() -> &'static DirtyCache {
-    static CACHE: OnceLock<DirtyCache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-/// Forget any cached freshness for `root`. Call after this process changes
-/// files under it (edits, writes) so the very next search sees them.
-pub fn invalidate_freshness(root: &Path) {
-    if let Ok(mut guard) = dirty_cache().lock() {
-        guard.retain(|cached, _| !cached.starts_with(root) && !root.starts_with(cached));
-    }
-}
-
-/// Relative paths that are new, or differ in size/mtime from the index.
+/// Relative paths that are new, or differ in identity from the index.
+/// Read the live inventory on each request: neither a recent query nor an
+/// edit made outside LeIndex can establish that the tree is still unchanged.
 pub fn dirty_files(root: &Path, index: &TextIndex) -> Arc<Vec<String>> {
-    if let Ok(guard) = dirty_cache().lock()
-        && let Some(entry) = guard.get(root)
-        && entry.cost >= DIRTY_CACHE_MIN_COST
-        && entry.at.elapsed() < DIRTY_CACHE_TTL
-    {
-        return Arc::clone(&entry.files);
-    }
-    let started = Instant::now();
     let rels = list_files(root, MAX_INDEX_FILES * 2, None);
-    let dirty: Vec<String> = pool().install(|| {
-        rels.par_iter()
+    Arc::new(pool().install(|| {
+        rels.into_par_iter()
             .filter(|rel| {
-                let Some(id) = index.id_of(rel) else {
+                let Some(known) = index.id_of(rel).and_then(|id| index.file(id)) else {
                     return true; // never indexed
                 };
-                let Some(known) = index.file(id) else {
-                    return true;
-                };
-                match std::fs::metadata(root.join(rel)) {
-                    // Every recorded field must match: size and mtime can be
-                    // forged by a metadata-preserving copy, so ctime/ino are
-                    // part of the comparison wherever the platform records
-                    // them (0 = not available on either side, a no-op term).
-                    Ok(meta) => {
-                        identity(&root.join(rel), &meta)
-                            != FileIdentity {
-                                size: known.size,
-                                mtime_ns: known.mtime_ns,
-                                ctime_ns: known.ctime_ns,
-                                ino: known.ino,
-                            }
-                    }
-                    Err(_) => false, // deleted: nothing to search
-                }
+                let path = root.join(rel);
+                std::fs::metadata(&path).is_ok_and(|meta| {
+                    // ctime/ino distinguish same-size, mtime-preserving edits.
+                    identity(&path, &meta)
+                        != FileIdentity {
+                            size: known.size,
+                            mtime_ns: known.mtime_ns,
+                            ctime_ns: known.ctime_ns,
+                            ino: known.ino,
+                        }
+                })
             })
-            .cloned()
             .collect()
-    });
-    let files = Arc::new(dirty);
-    if let Ok(mut guard) = dirty_cache().lock() {
-        guard.insert(
-            root.to_path_buf(),
-            DirtyEntry {
-                at: Instant::now(),
-                cost: started.elapsed(),
-                files: Arc::clone(&files),
-            },
-        );
-    }
-    files
+    }))
 }
 
 // ── Query ────────────────────────────────────────────────────────────────────
@@ -847,6 +796,7 @@ mod tests {
     use super::super::symbols::search_symbols;
     use super::*;
     use std::fs;
+    use std::time::Duration;
 
     pub(super) fn write(dir: &Path, rel: &str, text: &str) {
         let path = dir.join(rel);

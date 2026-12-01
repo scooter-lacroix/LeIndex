@@ -1021,7 +1021,7 @@ async fn test_find_uses_and_refreshes_the_index_when_the_project_is_indexed() {
     assert_eq!(first["roots"][0]["indexed"], true);
     assert!(dir.path().join(".leindex/textindex/index.bin").is_file());
 
-    std::thread::sleep(Duration::from_millis(20));
+    // An external write is visible on the next request, without a TTL wait.
     std::fs::write(
         dir.path().join("src/new.rs"),
         "fn added_after_indexing() {}\n",
@@ -1033,6 +1033,17 @@ async fn test_find_uses_and_refreshes_the_index_when_the_project_is_indexed() {
         "files added after the index was built are still found"
     );
     assert!(fresh["stats"]["changed_since_index"].as_u64().unwrap() >= 1);
+
+    // A subsequent same-size edit must invalidate the old candidate plan too.
+    std::fs::write(
+        dir.path().join("src/new.rs"),
+        "fn fixed_after_indexing() {}\n",
+    )
+    .unwrap();
+    let edited = run(dir.path(), json!({"pattern": "fixed_after_indexing"})).await;
+    assert_eq!(edited["total_matches"], 1);
+    let old = run(dir.path(), json!({"pattern": "added_after_indexing"})).await;
+    assert_eq!(old["total_matches"], 0);
 }
 
 #[tokio::test]
