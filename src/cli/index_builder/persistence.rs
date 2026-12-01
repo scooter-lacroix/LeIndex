@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tracing::info;
 
-use crate::graph::pdg::ProgramDependenceGraph;
 use crate::search::search::{SearchEngine, SearchSnapshot};
 
+pub(crate) use super::fingerprint::{pdg_search_fingerprint, persisted_search_identity_from_graph};
 use super::fragment;
 
 // ============================================================================
@@ -60,30 +60,6 @@ pub(crate) fn persist_embeddings_to_mmap(
 
 fn search_snapshot_path(project_path: &Path) -> PathBuf {
     project_path.join(".leindex").join("search_snapshot.bin")
-}
-
-/// The (nodes, edges, fingerprint) identity of a PDG as it will be
-/// RECONSTRUCTED from the published Pdg layer.
-///
-/// Snapshot and embedder freshness metadata must describe the persisted
-/// graph, not the raw in-memory one: the in-memory graph may legitimately
-/// hold several nodes sharing one `node_id` (external/import duplicates) and
-/// parallel same-type edges, which the layer format collapses (last-wins,
-/// matching the legacy SQL upserts). Identity recorded from the uncollapsed
-/// graph can therefore never match a layer-hydrated graph — every cold
-/// hydration would take the full TF-IDF rebuild path forever. Deriving the
-/// identity through the same collapse the layer round-trip applies makes
-/// save/load agreement structural instead of coincidental.
-pub(crate) fn persisted_search_identity_from_graph(
-    pdg: &crate::graph::pdg::ProgramDependenceGraph,
-) -> (usize, usize, String) {
-    let mut collapsed = crate::storage::generation::graph_codec::collapse_for_layer(pdg);
-    // Mirror hydration exactly: `load_from_storage_inner_at` normalizes
-    // external nodes BEFORE fingerprinting, so the identity must describe
-    // the same post-normalization graph or the freshness check fails.
-    super::normalize_external_nodes(&mut collapsed);
-    let fingerprint = pdg_search_fingerprint(&collapsed);
-    (collapsed.node_count(), collapsed.edge_count(), fingerprint)
 }
 
 /// Persist search metadata required for fast load_from_storage hydration.
@@ -184,6 +160,11 @@ pub(crate) fn persist_search_snapshot(
     Ok(())
 }
 
+/// Decode the search metadata shared by persisted files and leased layers.
+pub(crate) fn decode_search_snapshot(bytes: &[u8]) -> Result<SearchSnapshot> {
+    bincode::deserialize(bytes).context("Failed to deserialize search snapshot")
+}
+
 /// Try to load search metadata from an explicit storage directory.
 pub(crate) fn try_load_search_snapshot_from_storage(storage_path: &Path) -> Option<SearchSnapshot> {
     let path = storage_path.join("search_snapshot.bin");
@@ -193,10 +174,8 @@ pub(crate) fn try_load_search_snapshot_from_storage(storage_path: &Path) -> Opti
 
     match std::fs::read(&path)
         .with_context(|| format!("Failed to read search snapshot: {}", path.display()))
-        .and_then(|bytes| {
-            bincode::deserialize::<SearchSnapshot>(&bytes)
-                .context("Failed to deserialize search snapshot")
-        }) {
+        .and_then(|bytes| decode_search_snapshot(&bytes))
+    {
         Ok(snapshot) => {
             info!(
                 count = snapshot.indexed_nodes,
@@ -214,88 +193,6 @@ pub(crate) fn try_load_search_snapshot_from_storage(storage_path: &Path) -> Opti
             None
         }
     }
-}
-
-struct Blake3FormatWriter<'a>(&'a mut blake3::Hasher);
-
-impl std::fmt::Write for Blake3FormatWriter<'_> {
-    fn write_str(&mut self, value: &str) -> std::fmt::Result {
-        self.0.update(value.as_bytes());
-        Ok(())
-    }
-}
-
-/// Stable fingerprint of the PDG state that materially affects search
-/// hydration. This prevents a snapshot produced for one PDG from being reused
-/// after storage changes that happen to preserve node/edge counts.
-pub(crate) fn pdg_search_fingerprint(pdg: &ProgramDependenceGraph) -> String {
-    use std::fmt::Write as _;
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"leindex-pdg-search-v2");
-
-    // Each record is hashed independently and the digests are sorted, so the
-    // result is order-independent by construction — which makes the per-record
-    // work (167k BLAKE3 hashes on a mid-size project, ~110 ms serial) safe to
-    // spread across cores.
-    use rayon::prelude::*;
-    let node_ids: Vec<_> = pdg.node_indices().collect();
-    let mut nodes: Vec<[u8; 32]> = node_ids
-        .par_iter()
-        .filter_map(|&node_idx| {
-            pdg.get_node(node_idx).map(|node| {
-                let mut record = blake3::Hasher::new();
-                write!(
-                    Blake3FormatWriter(&mut record),
-                    "{}\0{:?}\0{}\0{}\0{}\0{}\0{}\0{}",
-                    node.id,
-                    node.node_type,
-                    node.name,
-                    node.file_path,
-                    node.byte_range.0,
-                    node.byte_range.1,
-                    node.complexity,
-                    node.language
-                )
-                .expect("hash writer is infallible");
-                *record.finalize().as_bytes()
-            })
-        })
-        .collect();
-    nodes.par_sort_unstable();
-    for node in nodes {
-        hasher.update(&node);
-    }
-
-    let edge_ids: Vec<_> = pdg.edge_indices().collect();
-    let mut edges: Vec<[u8; 32]> = edge_ids
-        .par_iter()
-        .filter_map(|&edge_idx| {
-            let edge = pdg.get_edge(edge_idx)?;
-            let (from, to) = pdg.edge_endpoints(edge_idx)?;
-            let from = pdg.get_node(from)?;
-            let to = pdg.get_node(to)?;
-            let mut record = blake3::Hasher::new();
-            write!(
-                Blake3FormatWriter(&mut record),
-                "{}\0{}\0{:?}\0{:?}\0{:?}\0{:?}",
-                from.id,
-                to.id,
-                edge.edge_type,
-                edge.metadata.call_count,
-                edge.metadata.variable_name,
-                edge.metadata.confidence.map(f32::to_bits)
-            )
-            .expect("hash writer is infallible");
-            Some(*record.finalize().as_bytes())
-        })
-        .collect();
-    edges.par_sort_unstable();
-    for edge in edges {
-        hasher.update(&edge);
-    }
-
-    hasher.finalize().to_hex().to_string()
 }
 
 /// Persist neural embeddings to mmap files for fast load_from_storage.

@@ -363,9 +363,11 @@ impl LeIndex {
     /// provider reports a terminal failure, the persisted fallback is valid
     /// until the next index generation.
     fn neural_search_should_be_attempted(&self) -> bool {
-        self.embedder
-            .as_ref()
-            .is_some_and(|embedder| embedder.has_neural() && embedder.neural_status() != "failed")
+        self.embedder.as_ref().is_some_and(|embedder| {
+            embedder.has_neural()
+                && embedder.neural_status() != "failed"
+                && self.search_engine.has_searchable_neural_vectors()
+        })
     }
 
     fn cached_search_results(
@@ -377,12 +379,20 @@ impl LeIndex {
         // Neural availability is part of the persisted cache key. A live
         // hybrid provider probes only the neural key; otherwise a stale
         // TF-IDF-only result would prevent the cold worker from starting.
-        let neural_required = !matches!(query_type, Some(crate::search::ranking::QueryType::Exact))
-            && self.neural_search_should_be_attempted();
-        for neural_available in [true, false] {
-            if neural_required && !neural_available {
-                continue;
-            }
+        let has_neural = self
+            .embedder
+            .as_ref()
+            .is_some_and(|embedder| embedder.has_neural());
+        let variants: &[bool] = if !has_neural
+            || matches!(query_type, Some(crate::search::ranking::QueryType::Exact))
+        {
+            &[false]
+        } else if self.neural_search_should_be_attempted() {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        for &neural_available in variants {
             let search_cache_key =
                 self.search_cache_key_for(query, top_k, query_type, neural_available);
             if let Some(CacheEntry::Binary {
@@ -827,6 +837,9 @@ impl LeIndex {
     #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
     pub fn generate_query_neural_embedding(&self, query: &str) -> Option<Vec<f32>> {
         let emb = self.embedder.as_ref()?;
+        if !emb.has_neural() || !self.search_engine.has_searchable_neural_vectors() {
+            return None;
+        }
         // Engram phrase-book: a repeat query is answered from the persistent
         // table without waking the embedder (no worker spawn, no model
         // digest, no network). Only real embedder output is ever stored.
@@ -1491,6 +1504,33 @@ mod tests {
     use super::{LeIndex, simple_stem};
     use crate::cli::memory::CacheEntry;
     use crate::search::{ranking::Score, search::SearchResult};
+
+    #[test]
+    fn test_fuzzy_ties_keep_first_graph_index_with_lazy_trigrams() {
+        use crate::graph::pdg::{Node, NodeType, ProgramDependenceGraph};
+
+        let mut lazy = ProgramDependenceGraph::new();
+        for (id, path) in [("first", "one.rs"), ("second", "two.rs")] {
+            lazy.add_node(Node {
+                id: id.into(),
+                node_type: NodeType::Function,
+                name: "network_client".into(),
+                file_path: path.into(),
+                byte_range: (0, 0),
+                complexity: 1,
+                language: "rust".into(),
+            });
+        }
+        let mut eager = lazy.clone();
+        eager.rebuild_trigram_index();
+        let expected = eager.find_by_id("first").unwrap();
+        assert!(!lazy.trigram_index_is_initialized());
+        assert_eq!(super::fuzzy_find_node(&lazy, "network"), Some(expected));
+        assert_eq!(
+            super::fuzzy_find_node(&lazy, "network"),
+            super::fuzzy_find_node(&eager, "network")
+        );
+    }
 
     fn cached_result(node_id: &str) -> SearchResult {
         SearchResult {

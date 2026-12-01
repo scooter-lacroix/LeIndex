@@ -41,7 +41,7 @@ fn isolate(command: &mut Command, home: &Path) {
 
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     replies: Receiver<(Instant, Value)>,
     next_id: u64,
     backlog: Vec<(Instant, Value)>,
@@ -72,7 +72,7 @@ impl Server {
         });
         let mut server = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             replies,
             next_id: 0,
             backlog: Vec::new(),
@@ -87,8 +87,9 @@ impl Server {
     }
 
     fn write(&mut self, message: &Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
     }
 
     fn notify(&mut self, method: &str) {
@@ -135,6 +136,121 @@ impl Drop for Server {
     }
 }
 
+/// VAL-CROSS-007: the CI-scaled idle soak samples an initialized MCP server,
+/// not the test runner or its other concurrent test threads.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_scenario_14_idle_soak_no_resource_growth() {
+    fn memory_kib(pid: u32) -> (u64, u64) {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+            .expect("read the running MCP server's memory accounting");
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("server memory accounting missing {name}"))
+        };
+        (field("Rss:"), field("Swap:"))
+    }
+
+    let project = tempfile::tempdir().expect("idle project");
+    let home = tempfile::tempdir().expect("isolated LeIndex home");
+    let mut server = Server::start(project.path(), home.path());
+    let reply = server.call("ping", json!({}));
+    assert!(reply["result"].is_object(), "server not ready: {reply}");
+
+    let pid = server.child.id();
+    let (rss_before, swap_before) = memory_kib(pid);
+    std::thread::sleep(Duration::from_millis(100));
+    let (rss_after, swap_after) = memory_kib(pid);
+    assert!(
+        rss_before > 0 && rss_after > 0,
+        "both samples must represent a running server"
+    );
+    let rss_delta = rss_after.abs_diff(rss_before);
+    assert!(
+        rss_delta < 1024,
+        "server RSS delta during idle should be <1 MiB, got {rss_delta} KiB"
+    );
+    assert!(
+        swap_after <= swap_before,
+        "server swap increased from {swap_before} to {swap_after} KiB during idle"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_stdio_holds_project_lock_until_eof() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let run_dir = home.path().join("run");
+    let lock_files = || {
+        std::fs::read_dir(&run_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
+            .collect::<Vec<_>>()
+    };
+
+    let mut server = Server::start(project.path(), home.path());
+    let locks = lock_files();
+    assert_eq!(locks.len(), 1, "lock missing after initialize: {locks:?}");
+    let owner = std::fs::read_to_string(&locks[0]).unwrap();
+    assert_eq!(owner.trim(), server.child.id().to_string());
+    let mut sibling = Server::start(project.path(), home.path());
+    assert_eq!(std::fs::read_to_string(&locks[0]).unwrap(), owner);
+    assert!(sibling.call("ping", json!({})).get("result").is_some());
+    drop(sibling);
+    assert_eq!(std::fs::read_to_string(&locks[0]).unwrap(), owner);
+
+    // Drop the only pipe writer and wait for the stdio server's normal exit,
+    // without a hanging test if EOF handling regresses.
+    drop(server.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+            panic!("MCP server did not exit on EOF");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    assert!(lock_files().is_empty(), "lock remained after clean exit");
+    assert!(!locks[0].with_extension("start").exists());
+}
+
+#[test]
+fn test_stdio_symbol_lookup_renders_call_site() {
+    let (project, home) = indexed_fixture();
+    let mut server = Server::start(project.path(), home.path());
+    let result = server.tool(
+        "leindex_explore",
+        json!({
+            "mode": "symbol_lookup",
+            "symbol": "retry_with_backoff",
+            "include_callers": true
+        }),
+    );
+    let text = text_of(&result);
+    assert!(
+        text.contains("run_retry") && text.contains("src/lib.rs:3"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "retry_with_backoff()"),
+        "{text}"
+    );
+}
+
 fn text_of(result: &Value) -> String {
     result["content"][0]["text"]
         .as_str()
@@ -157,7 +273,10 @@ fn write_project(root: &Path, files: usize) {
     }
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub fn retry_with_backoff() -> u32 { 3 }\n",
+        concat!(
+            "pub fn retry_with_backoff() -> u32 { 3 }\n",
+            "pub fn run_retry() -> u32 {\n    retry_with_backoff()\n}\n",
+        ),
     )
     .unwrap();
 }
@@ -210,12 +329,15 @@ fn test_tools_list_is_the_five_routers_with_a_discoverable_guide() {
     // `grouped.rs::test_grouped_listing_stays_small` (the RATIO guard there is
     // the real bound; this absolute ceiling only catches runaway growth).
     // Ledger: 14_000 -> 16_500 when the fifth router `leindex_git` landed;
-    // 16_500 -> 17_500 here because the PR-review remediation of the
+    // 16_500 -> 17_500 when the PR-review remediation of the
     // git/manage handler descriptions pushed the wire listing to exactly
     // 16_500 bytes (in-crate grouped listing 15_742, ratio 0.52 — well under
     // the 60% bound). The wire includes JSON-RPC framing, so it runs ~750
     // bytes above the in-crate figure the unit ledger measures.
-    assert!(bytes <= 17_500, "tools/list is {bytes} bytes");
+    // 17_500 -> 20_900: the integrated roadmap surface (all lanes — F's
+    // run/how_to_test, D's git mutations, G's symbol-lookup usage kinds)
+    // measures 19,842 wire bytes; ceiling ~5% above, matching grouped.rs.
+    assert!(bytes <= 20_900, "tools/list is {bytes} bytes");
 
     let resources = server.call("resources/list", json!({}));
     assert!(

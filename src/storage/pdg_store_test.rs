@@ -88,7 +88,7 @@ fn test_load_pdg_marks_legacy_precision_rows() {
 }
 
 #[test]
-fn test_load_pdg_trigram_fallback_rebuilds_when_row_absent() {
+fn test_load_pdg_builds_unpersisted_trigrams_on_first_lookup() {
     let temp = tempfile::tempdir().expect("tempdir");
     let storage = Storage::open(temp.path().join("leindex.db")).expect("open storage");
 
@@ -99,10 +99,13 @@ fn test_load_pdg_trigram_fallback_rebuilds_when_row_absent() {
         "no persisted trigram row exists"
     );
 
-    // The load-side contract (D5 verify): with no persisted trigram index,
-    // load_pdg rebuilds one from the loaded nodes instead of failing.
     let pdg = load_pdg(&storage, "proj").expect("load pdg without trigram row");
-    assert!(pdg.node_count() > 0);
+    assert!(!pdg.trigram_index_is_initialized());
+    let alpha = pdg.find_by_id("src/lib.rs:alpha").unwrap();
+    assert_eq!(
+        pdg.trigram_index().query("alpha"),
+        Some(vec![alpha.index() as u32])
+    );
 }
 
 #[test]
@@ -135,6 +138,7 @@ fn test_load_pdg_uses_persisted_trigram_index_when_present() {
         .expect("seed trigram row");
 
     let pdg = load_pdg(&storage, "proj").expect("load pdg with persisted trigram row");
+    assert!(pdg.trigram_index_is_initialized());
     assert_eq!(
         pdg.trigram_index().trigram_count(),
         graph.trigram_index().trigram_count(),

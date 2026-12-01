@@ -47,11 +47,15 @@ pub fn literal_trigrams(bytes: &[u8]) -> Vec<Trigram> {
 ///
 /// A 2 MiB presence bitset makes extraction O(bytes) with no hashing, and only
 /// the bits that were set are cleared afterwards, so per-file cost does not
-/// depend on the bitset size. Keep one per worker thread.
+/// depend on the bitset size. Small files sort their packed windows directly
+/// (at most 128 KiB of scratch) instead of initializing the dense set. This
+/// keeps small projects from allocating a bitset per parallel fold.
 pub struct Extractor {
-    seen: Vec<u64>,
+    seen: Option<Vec<u64>>,
     touched: Vec<Trigram>,
 }
+
+const SMALL_FILE_BYTES: usize = 32 * 1024;
 
 impl Default for Extractor {
     fn default() -> Self {
@@ -60,10 +64,10 @@ impl Default for Extractor {
 }
 
 impl Extractor {
-    /// Allocate the presence bitset.
+    /// Defer allocating the presence bitset until the first large file.
     pub fn new() -> Self {
         Self {
-            seen: vec![0; TRIGRAM_SPACE / 64],
+            seen: None,
             touched: Vec::new(),
         }
     }
@@ -71,16 +75,24 @@ impl Extractor {
     /// Distinct trigrams in `data`, sorted ascending.
     pub fn distinct(&mut self, data: &[u8]) -> Vec<Trigram> {
         self.touched.clear();
+        if data.len() <= SMALL_FILE_BYTES {
+            self.touched
+                .extend(data.windows(3).map(|w| pack(w[0], w[1], w[2])));
+            self.touched.sort_unstable();
+            self.touched.dedup();
+            return self.touched.clone();
+        }
+        let seen = self.seen.get_or_insert_with(|| vec![0; TRIGRAM_SPACE / 64]);
         for w in data.windows(3) {
             let t = pack(w[0], w[1], w[2]);
             let (word, bit) = ((t >> 6) as usize, 1u64 << (t & 63));
-            if self.seen[word] & bit == 0 {
-                self.seen[word] |= bit;
+            if seen[word] & bit == 0 {
+                seen[word] |= bit;
                 self.touched.push(t);
             }
         }
         for &t in &self.touched {
-            self.seen[(t >> 6) as usize] &= !(1u64 << (t & 63));
+            seen[(t >> 6) as usize] &= !(1u64 << (t & 63));
         }
         let mut out = self.touched.clone();
         out.sort_unstable();
@@ -116,5 +128,32 @@ mod tests {
         // A second call must not see bits left over from the first.
         let second = extractor.distinct(b"xyz");
         assert_eq!(second, literal_trigrams(b"xyz"));
+    }
+
+    #[test]
+    fn test_dense_trigram_scratch_is_allocated_only_for_large_files_and_reused() {
+        let mut extractor = Extractor::new();
+        let mut data = vec![b'A'; SMALL_FILE_BYTES];
+        data.extend_from_slice(b"\0\xffAb");
+        assert_eq!(
+            extractor.distinct(&data[..SMALL_FILE_BYTES]),
+            literal_trigrams(&data[..SMALL_FILE_BYTES])
+        );
+        assert!(extractor.seen.is_none());
+
+        assert_eq!(extractor.distinct(&data), literal_trigrams(&data));
+        let allocation = extractor.seen.as_ref().unwrap().as_ptr();
+        assert!(
+            extractor
+                .seen
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|&word| word == 0)
+        );
+        assert_eq!(extractor.distinct(b"Xyzxyz"), literal_trigrams(b"Xyzxyz"));
+        data.fill(b'Z');
+        assert_eq!(extractor.distinct(&data), literal_trigrams(&data));
+        assert_eq!(extractor.seen.as_ref().unwrap().as_ptr(), allocation);
     }
 }

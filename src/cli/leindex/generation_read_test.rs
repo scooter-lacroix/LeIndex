@@ -8,6 +8,7 @@
 //! so they cannot delay publication).
 
 use super::*;
+use crate::config::{LEINDEX_HOME_ENV, LeIndexConfig};
 use crate::feature_flags::{
     FeatureFlag, clear_flag_overrides_for_test, lock_flag_tests, set_flag_override_for_test,
 };
@@ -22,6 +23,7 @@ use crate::storage::generation::{
     read_generation_manifest,
 };
 use rusqlite::Connection;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -300,6 +302,81 @@ fn test_read_path_serves_published_generation() {
     }
 }
 
+#[test]
+fn test_legacy_pdg_generation_falls_back_to_the_published_catalog() {
+    let _guard = lock_flag_tests();
+    let _reset = crate::feature_flags::FlagOverrideReset;
+    set_flag_override_for_test(FeatureFlag::GenerationReaders, true);
+    set_flag_override_for_test(FeatureFlag::NeuralSearch, false);
+    set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn legacy_catalog_symbol() {}\n",
+    )
+    .unwrap();
+    let index = LeIndex::new(dir.path()).unwrap();
+    let storage_root = index.storage_path().to_path_buf();
+    index
+        .storage
+        .conn()
+        .execute(
+            "INSERT INTO intel_nodes (project_id, node_id, file_path, symbol_name, qualified_name,
+         language, node_type, complexity, content_hash, byte_range_start, byte_range_end,
+         created_at, updated_at)
+         VALUES (?1, 'src/lib.rs:legacy_catalog_symbol', 'src/lib.rs', 'legacy_catalog_symbol',
+          'legacy_catalog_symbol', 'rust', 'function', 1, 'hash', 0, 33, 0, 0)",
+            rusqlite::params![index.project_id],
+        )
+        .unwrap();
+    let symbols = encode_symbols_layer(index.storage.conn()).unwrap();
+    drop(index);
+
+    let cas = Arc::new(Mutex::new(
+        CasStore::open(storage_root.join("cas")).unwrap(),
+    ));
+    let mut writer = GenerationWriter::new(&storage_root, cas);
+    // A valid empty positional v1 layer must hydrate the graph via SQL.
+    let mut pdg = b"LIDX-PDG1".to_vec();
+    pdg.extend([1, 0, 0, 0]);
+    pdg.extend([0; 16]); // node, edge, string counts and string-region length
+    pdg.extend(blake3::hash(&[]).as_bytes());
+    let live_catalog = storage_root.join("leindex.db");
+    let db = vacuum_bytes(&live_catalog).unwrap();
+    for (kind, payload) in [
+        (LayerKind::Db, db),
+        (LayerKind::Pdg, pdg),
+        (LayerKind::Tfidf, encode_empty_tfidf()),
+        (LayerKind::Neural, encode_empty_neural()),
+        (LayerKind::Symbols, symbols),
+    ] {
+        writer.stage(kind, &payload).unwrap();
+    }
+    writer.publish(1).unwrap();
+    Connection::open(live_catalog)
+        .unwrap()
+        .execute("DELETE FROM intel_nodes", [])
+        .unwrap();
+
+    let mut restored = hydrate_generation_instance(dir.path());
+    assert!(
+        restored
+            .pdg()
+            .unwrap()
+            .find_by_name("legacy_catalog_symbol")
+            .is_some()
+    );
+    let hits = restored
+        .search(
+            "legacy_catalog_symbol",
+            10,
+            Some(crate::search::ranking::QueryType::Exact),
+        )
+        .unwrap();
+    assert_eq!(hits[0].symbol_name, "legacy_catalog_symbol");
+}
+
 /// D4 parity: the published Pdg layer is the authoritative graph (the SQL
 /// catalog no longer holds graph rows after the D5 write flip). The flag-gated
 /// read path must hydrate exactly the graph the pipeline published.
@@ -340,16 +417,44 @@ fn test_layer_hydration_matches_published_graph() {
 /// forces the rebuild-from-graph route. Same queries, same ids, same scores.
 #[test]
 fn test_layer_search_hydration_matches_graph_rebuild() {
+    const CHILD_HOME: &str = "LEINDEX_SELF_TEST_HYDRATION_HOME";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        assert_eq!(std::env::var_os(LEINDEX_HOME_ENV), Some(home));
+        assert_layer_search_hydration_matches_graph_rebuild();
+        return;
+    }
+
+    // Use a fresh config process for both legs. A writer lock in the parent
+    // cannot protect unrelated getenv calls from an in-process set_var.
+    let home = tempfile::tempdir().expect("sandbox home");
+    let test_name =
+        "cli::leindex::generation_read_tests::test_layer_search_hydration_matches_graph_rebuild";
+    let child = crate::test_env::run_self_test_with_env(
+        test_name,
+        &[
+            (CHILD_HOME, home.path().as_os_str()),
+            (LEINDEX_HOME_ENV, home.path().as_os_str()),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("running 1 test"),
+        "isolated hydration comparison did not pass\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+fn assert_layer_search_hydration_matches_graph_rebuild() {
     let _guard = lock_flag_tests();
     let _reset = crate::feature_flags::FlagOverrideReset;
+    // Populate the new process's config cache from its empty LEINDEX_HOME,
+    // not the host's embedder configuration.
+    LeIndexConfig::load_cached();
     let dir = tempfile::tempdir().expect("tempdir");
     write_fixture_project(dir.path());
-    // Keep this equivalence fixture TF-IDF-only while fresh installs enable
-    // neural search. RemoteEmbeddings must also be pinned: it is default-ON,
-    // and on hosts where an embeddinggemma route resolves (config or preset
-    // default) the layer-restored engine carries a live remote embedder while
-    // the graph rebuild stays TF-IDF — scores then diverge for environment
-    // reasons that have nothing to do with layer hydration.
+    // Publish a TF-IDF-only generation, then restore it with the normal
+    // remote preset enabled. A configured endpoint cannot change scores or
+    // receive queries until there are persisted vectors it can score.
     set_flag_override_for_test(FeatureFlag::NeuralSearch, false);
     set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, false);
     index_project_fixture(dir.path());
@@ -367,13 +472,54 @@ fn test_layer_search_hydration_matches_graph_rebuild() {
     );
 
     set_flag_override_for_test(FeatureFlag::GenerationReaders, true);
+    set_flag_override_for_test(FeatureFlag::RemoteEmbeddings, true);
+    set_flag_override_for_test(FeatureFlag::NeuralSearch, true);
+    #[cfg(feature = "remote-embeddings")]
+    assert!(
+        LeIndexConfig::load_cached()
+            .indexing
+            .embeddings
+            .resolved_remote()
+            .is_some(),
+        "the remote route must be available for this regression to exercise it"
+    );
     let mut from_layers = hydrate_generation_instance(dir.path());
+    assert!(
+        from_layers
+            .embedder
+            .as_ref()
+            .is_some_and(|embedder| !embedder.has_neural()),
+        "restoring a TF-IDF-only generation must not create the remote client"
+    );
     assert!(
         from_layers.search_engine().is_mmap_backed(),
         "search must be restored from the generation layers, not rebuilt"
     );
 
-    publish_live_generation(&storage_root, 2);
+    let artifact_dir = from_layers
+        .generation_snapshot
+        .as_ref()
+        .unwrap()
+        .artifact_dir();
+    for artifact in [
+        "embeddings.bin",
+        "search_snapshot.bin",
+        "tfidf_embedder.bin",
+    ] {
+        assert!(
+            !artifact_dir.join(artifact).exists(),
+            "native hydrate wrote {artifact}"
+        );
+    }
+
+    publish_generation_with_invalid_embedder(&storage_root, 2);
+    let mut from_invalid_embedder = hydrate_generation_instance(dir.path());
+    assert!(
+        !from_invalid_embedder.search_engine().is_mmap_backed(),
+        "a malformed native embedder must rebuild from the graph"
+    );
+
+    publish_live_generation(&storage_root, 3);
     let mut from_rebuild = hydrate_generation_instance(dir.path());
     assert!(
         !from_rebuild.search_engine().is_mmap_backed(),
@@ -386,6 +532,9 @@ fn test_layer_search_hydration_matches_graph_rebuild() {
         let rebuilt = from_rebuild
             .search(query, 10, None)
             .expect("rebuild search");
+        let malformed = from_invalid_embedder
+            .search(query, 10, None)
+            .expect("invalid embedder rebuild search");
         let project = |results: &[crate::search::search::SearchResult]| {
             results
                 .iter()
@@ -397,9 +546,32 @@ fn test_layer_search_hydration_matches_graph_rebuild() {
             project(&rebuilt),
             "layer-restored search diverged from graph rebuild for {query:?}"
         );
+        assert_eq!(
+            project(&layered),
+            project(&malformed),
+            "invalid native embedder changed graph rebuild results for {query:?}"
+        );
         compared += layered.len();
     }
     assert!(compared > 0, "the comparison must cover real hits");
+}
+
+fn publish_generation_with_invalid_embedder(storage: &std::path::Path, generation: u64) {
+    let source = GenerationSnapshot::open(storage).expect("read valid generation");
+    let cas = Arc::new(Mutex::new(CasStore::open(storage.join("cas")).unwrap()));
+    let mut writer = GenerationWriter::new(storage, cas);
+    for &kind in source.manifest().layers.keys() {
+        let payload = source.layer_bytes(kind).unwrap().unwrap();
+        let bytes = if kind == LayerKind::Embedder {
+            b"invalid"
+        } else {
+            payload.as_slice()
+        };
+        writer.stage(kind, bytes).expect("stage fixture layer");
+    }
+    writer
+        .publish(generation)
+        .expect("publish fixture generation");
 }
 
 /// No-stall test: a search fired mid-index returns immediately by serving the
@@ -502,6 +674,14 @@ fn test_no_stall_read_during_index() {
 
 /// No-writer-contention gate: a flock of concurrent generation readers must
 /// not delay publication (the read path never acquires the writer's locks).
+///
+/// The invariant is STRUCTURAL, and it is proven structurally: while every
+/// reader is inside its own hydration/search cycle, `ProjectWriteLock`'s
+/// non-blocking acquire must still succeed. A reader that had taken the lock
+/// would make that probe fail deterministically, on any machine, under any
+/// load — no timing involved. The wall-clock assertion below is only a
+/// backstop for a regression that delays the publisher WITHOUT holding the
+/// lock.
 #[test]
 fn test_read_path_no_writer_contention() {
     let _guard = lock_flag_tests();
@@ -511,17 +691,27 @@ fn test_read_path_no_writer_contention() {
     let storage_root = dir.path().join(".leindex");
     publish_live_generation(&storage_root, 1);
 
-    // Baseline: publish with no concurrent readers (this becomes the current
-    // generation the concurrent readers must serve).
-    let baseline = Instant::now();
-    publish_live_generation(&storage_root, 2);
-    let t_baseline = baseline.elapsed();
+    // Baseline: the PUBLISHER's own cost with no concurrent readers.
+    //
+    // Measured three times and reduced to its MAXIMUM, because this bound is
+    // compared against another publish: one lucky fast run cannot set a floor
+    // that a loaded machine can never reach. The earlier form derived its
+    // slack from a READER cycle while charging it to a PUBLISHER measurement,
+    // so a fast reader on a slow-to-publish machine produced a bound that
+    // could not be met with any amount of correctness.
+    let mut t_baseline = Duration::ZERO;
+    let mut generation = 1;
+    for _ in 0..3 {
+        generation += 1;
+        let started = Instant::now();
+        publish_live_generation(&storage_root, generation);
+        t_baseline = t_baseline.max(started.elapsed());
+    }
+    let served_generation = generation;
 
-    // Solo reader cycle: the yardstick for every timing bound below. Fixed
-    // wall-clock limits flake on a loaded or slow machine (and a panic while
-    // holding the flag lock used to poison it for unrelated tests); bounds
-    // that scale with a measured baseline still catch a reader that blocks
-    // the writer, which shows up as a large multiple, not a few milliseconds.
+    // Solo reader cycle: the yardstick for the reader budget. Fixed wall-clock
+    // limits flake on a loaded or slow machine (and a panic while holding the
+    // flag lock used to poison it for unrelated tests).
     set_flag_override_for_test(FeatureFlag::GenerationReaders, true);
     let solo = {
         let started = Instant::now();
@@ -531,34 +721,43 @@ fn test_read_path_no_writer_contention() {
         started.elapsed()
     };
     let reader_budget = (solo * 25).max(Duration::from_millis(800));
-    let writer_slack = (solo * 4).max(Duration::from_millis(400));
+    // Slack scales with the MEASURED publish cost, not with a reader cycle:
+    // the publisher's own scheduling and I/O noise is what this bound has to
+    // absorb, and the baseline is where that noise was sampled.
+    let writer_slack = (t_baseline * 3).max(Duration::from_millis(400));
 
     // Concurrent: 8 readers each open the leased snapshot and run a search
     // cycle while the writer publishes the next generation.
     let project = dir.path().to_path_buf();
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let readers: Vec<_> = (0..8)
         .map(|i| {
             let project = project.clone();
             let storage = storage_root.clone();
+            let in_flight = Arc::clone(&in_flight);
             thread::spawn(move || {
                 // Every reader must see the current generation's content and
                 // complete its search cycle promptly.
                 let snapshot = GenerationSnapshot::open(&storage).expect("reader open snapshot");
                 assert_eq!(
                     snapshot.generation(),
-                    2,
+                    served_generation,
                     "reader must serve the current generation"
                 );
+                // Signal that this reader is INSIDE its cycle, so the main
+                // thread can probe the writer lock while readers are busy.
+                in_flight.fetch_add(1, Ordering::SeqCst);
                 let started = Instant::now();
                 let mut idx = hydrate_generation_instance(&project);
                 let results = idx
                     .search("authenticate user", 10, None)
                     .expect("reader search");
+                let elapsed = started.elapsed();
+                in_flight.fetch_sub(1, Ordering::SeqCst);
                 assert!(
                     !results.is_empty(),
                     "reader {i} must get results from the current generation"
                 );
-                let elapsed = started.elapsed();
                 assert!(
                     elapsed < reader_budget,
                     "reader {i} took {elapsed:?} while writer published \
@@ -568,8 +767,37 @@ fn test_read_path_no_writer_contention() {
         })
         .collect();
 
+    // STRUCTURAL PROOF of the invariant the timing bound can only infer: with
+    // readers in flight, the writer's cross-process lock is still FREE.
+    //
+    // `try_acquire` is the same non-blocking `flock(LOCK_EX | LOCK_NB)` the
+    // real writer uses, so a reader holding it would answer `None` here — a
+    // deterministic failure at any speed, instead of a wall-clock margin that
+    // a loaded machine can eat. The wait is bounded so a reader that never
+    // starts fails the test rather than hanging it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no generation reader entered its cycle; the lock probe would prove nothing"
+        );
+        thread::yield_now();
+    }
+    for probe in 0..8 {
+        let free = ProjectWriteLock::try_acquire(&storage_root)
+            .unwrap_or_else(|error| panic!("write-lock probe {probe} errored: {error}"));
+        assert!(
+            free.is_some(),
+            "probe {probe}: a generation reader holds the writer's write lock while \
+             {} reader(s) are mid-cycle — the read path must never take it",
+            in_flight.load(Ordering::SeqCst)
+        );
+        drop(free);
+    }
+
     let concurrent = Instant::now();
-    publish_live_generation(&storage_root, 3);
+    generation += 1;
+    publish_live_generation(&storage_root, generation);
     let t_concurrent = concurrent.elapsed();
 
     // Readers must finish while the override is still ON: each reader's

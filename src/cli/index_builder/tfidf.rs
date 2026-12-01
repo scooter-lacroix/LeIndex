@@ -362,12 +362,18 @@ impl TfIdfEmbedder {
         }
         let bytes = std::fs::read(&path)
             .with_context(|| format!("Failed to read persisted embedder: {}", path.display()))?;
-        let state: TfIdfPersistedState = bincode::deserialize(&bytes).with_context(|| {
+        Self::decode_persisted(&bytes).with_context(|| {
             format!(
                 "Failed to deserialize persisted embedder: {}",
                 path.display()
             )
-        })?;
+        })
+    }
+
+    /// Decode the persisted file or verified CAS payload with identical
+    /// schema/version and value validation.
+    pub(crate) fn decode_persisted(bytes: &[u8]) -> Result<Option<Self>> {
+        let state: TfIdfPersistedState = bincode::deserialize(bytes)?;
         Ok(Self::from_persisted_state(state))
     }
 

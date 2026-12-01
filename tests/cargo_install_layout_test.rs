@@ -483,7 +483,7 @@ mod docs_packaging {
 }
 
 // ============================================================================
-// `full` completeness — the default feature set must not silently drop a feature
+// `full` completeness — the default feature set must not silently drop a product feature
 // ============================================================================
 
 mod feature_completeness {
@@ -549,15 +549,16 @@ mod feature_completeness {
         out
     }
 
-    /// VAL-CARGO-014: every feature the crate defines is a member of `full`.
+    /// VAL-CARGO-014: every product feature is a member of `full`.
     ///
     /// A feature omitted from `full` is silently compiled out of a default
     /// build, and the failure surfaces far away as an `INACTIVE` setup check
     /// with no `issue:` line. That is exactly how `system-one` and `onnx` were
     /// lost. `default` selects the set, `minimal` is the deliberate opt-out,
-    /// and `full` is the umbrella itself — those three are not members.
+    /// and `full` is the umbrella itself. The only additional exception
+    /// is `memprof`, allocator instrumentation for explicitly requested builds.
     #[test]
-    fn test_full_feature_set_includes_every_defined_feature() {
+    fn test_full_feature_set_includes_every_product_feature() {
         let features = feature_table(&root_cargo_toml());
         let full = features
             .iter()
@@ -565,7 +566,7 @@ mod feature_completeness {
             .map(|(_, value)| value.clone())
             .expect("root Cargo.toml must define a 'full' feature");
 
-        let exempt = ["default", "full", "minimal"];
+        let exempt = ["default", "full", "minimal", "memprof"];
         let missing: Vec<&str> = features
             .iter()
             .map(|(name, _)| name.as_str())
@@ -575,8 +576,30 @@ mod feature_completeness {
 
         assert!(
             missing.is_empty(),
-            "root 'full' feature MUST list every defined feature; missing: {missing:?}.\n\
+            "root 'full' feature MUST list every product feature; missing: {missing:?}.\n\
              full = {full}"
         );
+    }
+
+    #[test]
+    fn test_memprof_is_explicitly_opt_in() {
+        let features = feature_table(&root_cargo_toml());
+        let dependencies = |name: &str| {
+            features
+                .iter()
+                .find(|(feature, _)| feature == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_else(|| panic!("root Cargo.toml must define a '{name}' feature"))
+        };
+        assert!(
+            dependencies("memprof").contains("\"dep:tikv-jemallocator\""),
+            "memprof must continue enabling the profiling allocator"
+        );
+        for (name, value) in &features {
+            assert!(
+                name == "memprof" || !value.contains("\"memprof\""),
+                "{name} must not implicitly select the profiling allocator"
+            );
+        }
     }
 }

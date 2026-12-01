@@ -6,8 +6,8 @@
 //! synthesizes from a legacy catalog, so generation layers produced by
 //! migration and by live publication are interchangeable. Decode direction:
 //! a [`PdgReader`] over a version-2 payload rebuilds the full graph
-//! (nodes with every field, edges with metadata, precision markers,
-//! trigram index) without touching the SQL catalog.
+//! (nodes with every field, edges with metadata, and precision markers)
+//! without touching the SQL catalog. Trigram postings remain lazy.
 //!
 //! Edge endpoints reference nodes by their **interned `node.id` string id**
 //! (not a positional row index) — the convention shared with the migration
@@ -382,11 +382,37 @@ fn encode_option_u32(
     Ok(())
 }
 
+/// Borrowed projection of a v2 node for consumers that need only byte spans.
+pub(crate) struct PdgSymbolSpan<'a> {
+    pub(crate) file_path: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) kind: &'static str,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
 impl PdgReader {
+    pub(crate) fn symbol_span(
+        &self,
+        index: usize,
+    ) -> Result<Option<PdgSymbolSpan<'_>>, GraphCodecError> {
+        let node = self.node_full(index)?;
+        if node.byte_end <= node.byte_start {
+            return Ok(None);
+        }
+        Ok(Some(PdgSymbolSpan {
+            file_path: required_str(self, node.file_path, "file path")?,
+            name: required_str(self, node.symbol_name, "symbol name")?,
+            kind: node_type_name_v2(node.node_type)?,
+            start: node.byte_start,
+            end: node.byte_end,
+        }))
+    }
+
     /// Decode a version-2 PDG layer into a full in-memory graph.
     ///
     /// Rebuilds every `Node` field, edge metadata (sentinels → `None`),
-    /// precision markers, and the trigram index. Version-1 payloads are
+    /// and precision markers. Trigrams are lazy. Version-1 payloads are
     /// rejected (they are positional catalog snapshots; hydrate those through
     /// the legacy SQL path).
     pub fn to_program_dependence_graph(&self) -> Result<ProgramDependenceGraph, GraphCodecError> {
@@ -410,26 +436,31 @@ impl PdgReader {
     fn decode_pdg_v2_nodes(
         &self,
         graph: &mut ProgramDependenceGraph,
-    ) -> Result<HashMap<String, crate::graph::pdg::NodeId>, GraphCodecError> {
-        let mut node_id_to_graph: HashMap<String, crate::graph::pdg::NodeId> = HashMap::new();
+    ) -> Result<HashMap<&str, crate::graph::pdg::NodeId>, GraphCodecError> {
+        let mut node_id_to_graph = HashMap::with_capacity(self.num_nodes());
+        let mut file_paths: HashMap<&str, Arc<str>> = HashMap::new();
         for index in 0..self.num_nodes() {
             let record = self.node_full(index)?;
-            let id = required_string(self, record.node_id, "node id")?;
+            let id = required_str(self, record.node_id, "node id")?;
             let name = required_string(self, record.symbol_name, "symbol name")?;
-            let file_path = required_string(self, record.file_path, "file path")?;
+            let file_path = required_str(self, record.file_path, "file path")?;
+            let file_path = file_paths
+                .entry(file_path)
+                .or_insert_with(|| Arc::from(file_path))
+                .clone();
             let language = required_string(self, record.language, "language")?;
             let node_type = graph_node_type(record.node_type)?;
             let graph_node = graph.add_node_without_trigrams(Node {
-                id: id.clone(),
+                id: id.to_owned(),
                 node_type,
                 name,
-                file_path: Arc::from(file_path),
+                file_path,
                 byte_range: (record.byte_start as usize, record.byte_end as usize),
                 complexity: record.complexity,
                 language,
             });
             if record.precision {
-                graph.mark_precision_symbol(id.clone());
+                graph.mark_precision_symbol(id.to_owned());
             }
             node_id_to_graph.insert(id, graph_node);
         }
@@ -441,15 +472,15 @@ impl PdgReader {
     fn decode_pdg_v2_edges(
         &self,
         graph: &mut ProgramDependenceGraph,
-        node_id_to_graph: &HashMap<String, crate::graph::pdg::NodeId>,
+        node_id_to_graph: &HashMap<&str, crate::graph::pdg::NodeId>,
     ) -> Result<(), GraphCodecError> {
         for index in 0..self.num_edges() {
             let edge = self.edge(index)?;
             let source_id = resolve_interned_node(self, edge.src, index, "source")?;
             let target_id = resolve_interned_node(self, edge.dst, index, "target")?;
             let (source, target) = match (
-                node_id_to_graph.get(&source_id),
-                node_id_to_graph.get(&target_id),
+                node_id_to_graph.get(source_id),
+                node_id_to_graph.get(target_id),
             ) {
                 (Some(source), Some(target)) => (*source, *target),
                 _ => {
@@ -481,33 +512,36 @@ impl PdgReader {
                 },
             );
         }
-        graph.rebuild_trigram_index();
         Ok(())
     }
 }
 
 /// Resolve an edge-endpoint interned id to its node-id string.
-fn resolve_interned_node(
-    reader: &PdgReader,
+fn resolve_interned_node<'a>(
+    reader: &'a PdgReader,
     interned: u32,
     edge_index: usize,
     role: &str,
-) -> Result<String, GraphCodecError> {
+) -> Result<&'a str, GraphCodecError> {
+    reader.resolve_string(interned).ok_or_else(|| {
+        GraphCodecError::Invalid(format!(
+            "edge {edge_index} {role} string id {interned} does not resolve"
+        ))
+    })
+}
+
+fn required_str<'a>(
+    reader: &'a PdgReader,
+    id: u32,
+    field: &str,
+) -> Result<&'a str, GraphCodecError> {
     reader
-        .resolve_string(interned)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            GraphCodecError::Invalid(format!(
-                "edge {edge_index} {role} string id {interned} does not resolve"
-            ))
-        })
+        .resolve_string(id)
+        .ok_or_else(|| GraphCodecError::Invalid(format!("invalid interned {field} string id {id}")))
 }
 
 fn required_string(reader: &PdgReader, id: u32, field: &str) -> Result<String, GraphCodecError> {
-    reader
-        .resolve_string(id)
-        .map(str::to_owned)
-        .ok_or_else(|| GraphCodecError::Invalid(format!("invalid interned {field} string id {id}")))
+    required_str(reader, id, field).map(str::to_owned)
 }
 
 fn graph_node_type(code: u32) -> Result<NodeType, GraphCodecError> {
@@ -598,7 +632,6 @@ pub fn collapse_for_layer(pdg: &ProgramDependenceGraph) -> ProgramDependenceGrap
         let target = node_index_by_id[target_id];
         collapsed.add_edge(source, target, edge.clone());
     }
-    collapsed.rebuild_trigram_index();
     collapsed
 }
 

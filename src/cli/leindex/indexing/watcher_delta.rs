@@ -79,9 +79,10 @@ impl LeIndex {
             }
             let _ = crate::cli::index_freshness::save_health(self.storage_path(), &health);
         }
-        let db = self.storage_path().join("leindex.db");
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&db) {
-            let _ = file.set_modified(scanned_at);
+        if let Err(error) =
+            crate::cli::index_freshness::record_verified_scan(self.storage_path(), scanned_at)
+        {
+            tracing::debug!(%error, "Could not record index scan watermark");
         }
     }
 

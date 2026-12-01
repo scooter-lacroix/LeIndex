@@ -171,15 +171,32 @@ impl BlobMmap {
     /// mmap `path`, validate the CAS blob frame, and return a handle whose
     /// [`payload`](Self::payload) accessor yields the inner payload bytes.
     fn open(path: &Path) -> Result<Self, ReaderError> {
+        Self::open_with_expected_hash(path, None)
+    }
+
+    fn open_with_expected_hash(
+        path: &Path,
+        expected_hash: Option<&[u8; 32]>,
+    ) -> Result<Self, ReaderError> {
         let file = File::open(path)?;
+        let frame_len = file.metadata()?.len();
+        if frame_len < BLOB_HEADER_LEN as u64 {
+            return Err(BadBlob::Truncated {
+                min: BLOB_HEADER_LEN,
+                actual: frame_len as usize,
+            }
+            .into());
+        }
         // SAFETY: mmap of a regular file. The file handle is kept open for the
         // lifetime of the mapping, and we do not mutate the file from this
         // process. Other processes may rewrite the file via atomic rename, but
         // the inode we mmaped stays live until we close our file handle.
         let mmap = unsafe { Mmap::map(&file)? };
         // Validate the CAS frame and locate the payload region.
-        blob::validate_blob(&mmap[..])?;
-        let (payload_slice, _hash) = extract_payload(&mmap[..])?;
+        let (payload_slice, hash) = extract_payload(&mmap[..])?;
+        if expected_hash.is_some_and(|expected| *expected != hash) {
+            return Err(BadBlob::HashMismatch.into());
+        }
         let payload_offset = BLOB_HEADER_LEN;
         let payload_len = payload_slice.len();
         let mmap_arc = Arc::new(mmap);
@@ -221,6 +238,16 @@ impl BlobMmap {
             std::slice::from_raw_parts(start, end - self.payload_offset)
         }
     }
+}
+
+/// Visit a verified, content-addressed payload without copying it to the heap.
+pub(super) fn with_verified_blob_payload<T>(
+    path: &Path,
+    hash: &[u8; 32],
+    visit: impl FnOnce(&[u8]) -> T,
+) -> Result<T, ReaderError> {
+    let blob = BlobMmap::open_with_expected_hash(path, Some(hash))?;
+    Ok(visit(blob.payload()))
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +974,16 @@ impl TfidfReader {
     /// Iterate over all entries in storage order.
     pub fn entries(&self) -> impl Iterator<Item = TfidfEntry> + '_ {
         (0..self.num_entries).map(move |i| self.entry_at(i))
+    }
+
+    /// Iterate an ordinal span in O(number of returned entries), without
+    /// advancing a decoding iterator across the entire discarded prefix.
+    #[cfg(feature = "cli")]
+    pub(crate) fn entries_in_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = TfidfEntry> + '_ {
+        (range.start..range.end.min(self.num_entries)).map(move |index| self.entry_at(index))
     }
 
     /// Look up the TF-IDF value for a `(doc_id, term_id)` pair via binary

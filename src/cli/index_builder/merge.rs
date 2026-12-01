@@ -4,7 +4,7 @@
 // graph: exact-id deduping merge, per-file removal, external normalization.
 
 use super::ProgramDependenceGraph;
-use crate::graph::pdg::NodeType;
+use crate::graph::pdg::{Node, NodeType};
 use anyhow::Result;
 use tracing::{info, warn};
 
@@ -73,6 +73,12 @@ pub(crate) fn remove_file_from_pdg(
     Ok(())
 }
 
+/// Whether legacy fields will be normalized when reading this graph.
+pub(super) fn needs_external_normalization(node: &Node) -> bool {
+    (node.language == "external" || node.language.starts_with("external:"))
+        && node.node_type != NodeType::External
+}
+
 /// Normalize external nodes: ensure any node with `language == "external"`
 /// also has `NodeType::External` — and carries the graph-level external
 /// path. The flip goes through [`ProgramDependenceGraph::repath_node`],
@@ -85,13 +91,7 @@ pub(crate) fn remove_file_from_pdg(
 pub(crate) fn normalize_external_nodes(pdg: &mut ProgramDependenceGraph) {
     let to_migrate: Vec<petgraph::graph::NodeIndex> = pdg
         .node_indices()
-        .filter(|idx| {
-            let Some(node) = pdg.get_node(*idx) else {
-                return false;
-            };
-            let is_external = node.language == "external" || node.language.starts_with("external:");
-            is_external && node.node_type != NodeType::External
-        })
+        .filter(|idx| pdg.get_node(*idx).is_some_and(needs_external_normalization))
         .collect();
     for idx in &to_migrate {
         if let Some(node) = pdg.get_node_mut(*idx) {
@@ -100,8 +100,7 @@ pub(crate) fn normalize_external_nodes(pdg: &mut ProgramDependenceGraph) {
     }
     // One batched re-path (round-10 Kilo): per-node `repath_node` calls paid
     // a whole-trigram-keyspace compaction walk each; the batch runs it once.
-    // This runs on the project write lock in the watcher delta path and
-    // again during persistence fingerprinting, so the factor is real.
+    // This runs on the project write lock in the watcher delta path.
     let migrated =
         pdg.repath_nodes_to_file_path(&to_migrate, crate::graph::pdg::EXTERNAL_NODE_FILE_PATH);
     if migrated > 0 {

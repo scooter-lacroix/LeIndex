@@ -78,6 +78,31 @@ fn node(id: &str, name: &str, file: &str, node_type: GraphNodeType) -> Node {
 }
 
 #[test]
+fn test_hydrated_nodes_share_their_file_path() {
+    let mut pdg = ProgramDependenceGraph::new();
+    for (id, name, file) in [
+        ("src/a.rs:alpha", "alpha", "src/a.rs"),
+        ("src/a.rs:beta", "beta", "src/a.rs"),
+        ("src/b.rs:gamma", "gamma", "src/b.rs"),
+    ] {
+        pdg.add_node_without_trigrams(node(id, name, file, GraphNodeType::Function));
+    }
+    let decoded = round_trip(&pdg);
+    let path = |name| {
+        &decoded
+            .get_node(decoded.find_by_name(name).unwrap())
+            .unwrap()
+            .file_path
+    };
+    assert!(Arc::ptr_eq(path("alpha"), path("beta")));
+    assert!(!Arc::ptr_eq(path("alpha"), path("gamma")));
+    assert_eq!(canonical_pdg(&decoded), canonical_pdg(&pdg));
+    assert!(!decoded.trigram_index_is_initialized());
+    let expected = crate::graph::trigram::TrigramIndex::build_from_pdg(&decoded);
+    assert_eq!(decoded.trigram_index().serialize(), expected.serialize());
+}
+
+#[test]
 fn test_round_trip_preserves_every_node_field() {
     let mut pdg = ProgramDependenceGraph::new();
     let a = pdg.add_node_without_trigrams(Node {

@@ -8,9 +8,47 @@
 use clap::Subcommand;
 use std::path::PathBuf;
 
+pub(super) const SEARCH_COMMAND_NAME: &str = "search";
+pub(super) const SEARCH_COMMAND_ALIAS: &str = "leindex_search";
+
+// Keep the public Commands enum and the reduced parser's Search branch in
+// sync without changing any public variant's shape or the full help order.
+macro_rules! commands_with_search {
+    ($(#[$meta:meta])* $visibility:vis $name:ident; [$($before:tt)*] [$($after:tt)*]) => {
+        $(#[$meta])*
+        #[derive(Subcommand, Debug)]
+        $visibility enum $name {
+            $($before)*
+            /// Search indexed code
+            #[command(name = SEARCH_COMMAND_NAME, visible_alias = SEARCH_COMMAND_ALIAS)]
+            Search {
+                /// Search query
+                #[arg(value_name = "QUERY")]
+                query: String,
+
+                /// Maximum number of results to return
+                #[arg(long = "top-k", default_value = "10")]
+                top_k: usize,
+
+                /// Rerank backend for this run (overrides [search] rerank_backend).
+                #[arg(
+                    long = "rerank",
+                    value_name = "BACKEND",
+                    value_parser = ["onnx", "system-one", "off"]
+                )]
+                rerank: Option<String>,
+            },
+            $($after)*
+        }
+    };
+}
+
+commands_with_search!(pub(super) SearchOnlyCommand; [] []);
+
+commands_with_search!(
 /// Available CLI commands
-#[derive(Subcommand, Debug)]
-pub enum Commands {
+pub Commands;
+[
     /// Index a project for code search and analysis
     #[command(visible_alias = "leindex_index")]
     Index {
@@ -35,27 +73,8 @@ pub enum Commands {
         #[arg(long = "max-memory", value_name = "MB")]
         max_memory: Option<u64>,
     },
-
-    /// Search indexed code
-    #[command(visible_alias = "leindex_search")]
-    Search {
-        /// Search query
-        #[arg(value_name = "QUERY")]
-        query: String,
-
-        /// Maximum number of results to return
-        #[arg(long = "top-k", default_value = "10")]
-        top_k: usize,
-
-        /// Rerank backend for this run (overrides [search] rerank_backend).
-        #[arg(
-            long = "rerank",
-            value_name = "BACKEND",
-            value_parser = ["onnx", "system-one", "off"]
-        )]
-        rerank: Option<String>,
-    },
-
+]
+[
     /// Perform deep analysis with context expansion
     #[command(visible_alias = "leindex_deep_analyze")]
     Analyze {
@@ -367,7 +386,8 @@ pub enum Commands {
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
     },
-}
+]
+);
 
 /// Actions for `leindex daemon`.
 #[derive(Subcommand, Debug)]

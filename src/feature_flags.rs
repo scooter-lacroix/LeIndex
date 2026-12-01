@@ -600,40 +600,34 @@ fn flag_store() -> &'static FlagStore {
 
 /// Log the state of all feature flags at startup (spec §12.3).
 ///
-/// Each flag is logged with its name, env-var, and effective ON/OFF state.
-/// Called from the daemon and the inline server entry points so the user can
-/// audit which workstream features are active in their deployment. The roll
-/// out plan (§12.3) requires flag state to be visible at daemon start.
+/// Reports the active flag names and active/inactive counts from daemon and
+/// inline server entry points. The rollout (§12.3) startup audit is an INFO
+/// event; deployments that filter INFO can still inspect the effective state with `leindex feature-flags`.
 pub fn log_flag_state() {
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
     let flags = all_flags();
-    let active: Vec<&FeatureFlag> = flags
+    let active = flags
         .iter()
         .filter(|(_, enabled)| *enabled)
-        .map(|(flag, _)| flag)
-        .collect();
-    let inactive_count = flags.len() - active.len();
-    let legacy = legacy_mode_enabled();
+        .map(|(flag, _)| {
+            let name = flag.env_var();
+            name.strip_prefix("LEINDEX_FEATURE_").unwrap_or(name)
+        })
+        .collect::<Vec<_>>();
+    let inactive = flags.len() - active.len();
+    let legacy = if legacy_mode_enabled() {
+        " (LEINDEX_LEGACY=1 — v2.0.0 rollout reverted)"
+    } else {
+        ""
+    };
     tracing::info!(
-        "Feature flags at startup: {} active, {} inactive{}. \
-         Active: [{}]",
+        "Feature flags at startup: {} active, {} inactive{}. Active: [{}]",
         active.len(),
-        inactive_count,
-        if legacy {
-            " (LEINDEX_LEGACY=1 — v2.0.0 rollout reverted)"
-        } else {
-            ""
-        },
-        active
-            .iter()
-            .map(|f| format!(
-                "{} ({})",
-                f.env_var()
-                    .strip_prefix("LEINDEX_FEATURE_")
-                    .unwrap_or(f.env_var()),
-                f.is_enabled()
-            ))
-            .collect::<Vec<_>>()
-            .join(", "),
+        inactive,
+        legacy,
+        active.join(", "),
     );
 }
 

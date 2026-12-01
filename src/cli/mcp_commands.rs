@@ -150,7 +150,8 @@ pub(super) async fn cmd_mcp_stdio_impl(
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .and_then(|path| path.canonicalize().ok());
-    if let Some(canonical) = lock_target {
+    // Keep the sidecars until stdio shuts down, not just until setup finishes.
+    let _lock_guard = lock_target.and_then(|canonical| {
         let (outcome, guard) = McpProjectLock::try_acquire(&canonical);
         if let LockOutcome::AlreadyOwned { pid } = outcome {
             tracing::warn!(
@@ -158,9 +159,8 @@ pub(super) async fn cmd_mcp_stdio_impl(
                  this instance continues in advisory mode (D-3)"
             );
         }
-        // Held for the process lifetime; Drop releases the sidecars on exit.
-        let _lock_guard = guard;
-    }
+        guard
+    });
 
     let server = crate::cli::mcp::server::McpServer::new(
         crate::cli::mcp::server::McpServerConfig::default(),
@@ -1078,9 +1078,11 @@ async fn handle_mcp_request(
             handle_prompt_get(&request),
         ))),
         "resources/list" => Ok(Some(JsonRpcResponse::success(id, list_resources_json()))),
+        // stdio is single-client: no per-connection session id exists, so the
+        // ledger resource renders the process-default view.
         "resources/read" => Ok(Some(JsonRpcResponse::from_result(
             id,
-            handle_resource_read(&request),
+            handle_resource_read(&request, None),
         ))),
         _ => Ok(Some(JsonRpcResponse::error(
             id,

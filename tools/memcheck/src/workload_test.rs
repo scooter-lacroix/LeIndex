@@ -294,20 +294,12 @@ fn test_descendant_phase_does_not_fold_reaped_peak_into_main_rss() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_reaped_unseen_descendant_is_not_folded_into_main_rss() {
-    // The case `seen == false` cannot rule out, and the reason the fold cannot
-    // rest on the live poller alone: `/proc/<pid>/task/<tid>/children` lists
-    // DIRECT children, so a descendant that is reaped and reparented is never
-    // observed. Here the shell spawns a memory-hungry helper in the background
-    // and exits without waiting for it, so `wait4` still folds the helper's
-    // peak into `ru_maxrss` while the poller only ever saw an immediate child
-    // it can no longer report.
-    //
-    // Without a magnitude guard this phase certifies "ran no descendants" and
-    // charges the helper's peak to leindex — precisely the 733 MiB SCIP
-    // regression the descendant check exists to prevent. The guard rejects it
-    // because the lifetime mark dwarfs every peak actually measured on the
-    // measured process.
+fn test_waited_grandchild_peak_is_not_folded_into_main_rss() {
+    // wait4 propagates the high-water mark through an explicitly waited
+    // process chain, not through an orphan. Exercise the real nested case
+    // without assuming a live sample sees (or misses) a particular process.
+    // The forced-unseen attribution decision is tested independently by
+    // test_lifetime_fold_refuses_a_peak_no_observation_accounts_for.
     const DESCENDANT_KIB: u64 = 128 * 1024;
     let fixture = tempfile::tempdir().unwrap();
     let config = WorkloadConfig {
@@ -320,17 +312,19 @@ fn test_reaped_unseen_descendant_is_not_folded_into_main_rss() {
     };
     let report = run_command_phase_with_peak_support(
         &config,
-        "descendant_orphaned",
+        "descendant_grandchild",
         |_, _| {
             let mut command = Command::new("/bin/sh");
-            // The helper is backgrounded and NOT waited on; the shell exits
-            // first, leaving the helper reparented to init.
-            command.arg("-c").arg(format!(
-                "MEMCHECK_PEAK_CHILD=transient MEMCHECK_PEAK_CHILD_KIB={DESCENDANT_KIB} \
-                 MEMCHECK_PEAK_CHILD_SLEEP_MS=0 '{helper}' --exact \
-                 workload::tests::test_command_peak_child & sleep 0.15",
-                helper = std::env::current_exe().unwrap().display(),
-            ));
+            command
+                .arg("-c")
+                // Call wait at both levels so the kernel has accounted for the
+                // descendant when it reports the outer shell's lifetime peak.
+                .arg(r#"/bin/sh -c '"$1" --exact workload::tests::test_command_peak_child & wait $!' child "$1" & wait $!"#)
+                .arg("parent")
+                .arg(std::env::current_exe().unwrap())
+                .env("MEMCHECK_PEAK_CHILD", "transient")
+                .env("MEMCHECK_PEAK_CHILD_KIB", DESCENDANT_KIB.to_string())
+                .env("MEMCHECK_PEAK_CHILD_SLEEP_MS", "0");
             command
         },
         true,
@@ -339,13 +333,12 @@ fn test_reaped_unseen_descendant_is_not_folded_into_main_rss() {
 
     assert!(
         report.descendants.peak_rss_kib >= DESCENDANT_KIB,
-        "the lifetime peak {} KiB must include the orphaned descendant",
+        "the lifetime peak {} KiB must include the waited grandchild",
         report.descendants.peak_rss_kib
     );
     assert!(
         report.rss_max_kib < DESCENDANT_KIB,
-        "rss_max_kib {} KiB must not adopt a descendant's peak that was reaped \
-         before the poller could see it",
+        "rss_max_kib {} KiB must not include the grandchild's peak",
         report.rss_max_kib
     );
 }

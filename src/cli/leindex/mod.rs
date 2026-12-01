@@ -485,11 +485,7 @@ impl LeIndex {
             .canonicalize()
             .context("Failed to canonicalize project path")?;
 
-        let project_id = project_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let project_id = Self::base_project_id(&project_path);
 
         // Initialize storage with multi-location fallback and retry
         let storage_path = Self::resolve_storage_path(&project_path)?;
@@ -562,6 +558,68 @@ impl LeIndex {
             project_path
         );
 
+        let mut instance =
+            Self::from_open_storage(project_path, storage_path, project_id, unique_id, storage)?;
+        // Restore persisted index stats for diagnostics; they are not needed
+        // by the one-shot search reader, which gets counts from hydration.
+        if let Err(err) = instance.load_stats_from_storage() {
+            warn!("Failed to load persisted index stats: {err:#}");
+        }
+        Ok(instance)
+    }
+
+    fn base_project_id(project_path: &Path) -> String {
+        project_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    }
+
+    /// Open a leased search reader without initializing the writer catalog.
+    /// Only one-shot CLI search uses this instance, never indexing or recovery.
+    /// Missing/legacy artifacts and explicit migration use the original path.
+    pub(crate) fn try_open_search_reader(project_path: &Path) -> Result<Option<Self>> {
+        use crate::feature_flags::FeatureFlag;
+
+        if !FeatureFlag::GenerationReaders.is_enabled()
+            || FeatureFlag::GenerationMigration.is_enabled()
+        {
+            return Ok(None);
+        }
+        let Some(storage_path) = Self::resolve_existing_storage_path(project_path) else {
+            return Ok(None);
+        };
+        let db_path = storage_path.join("leindex.db");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let storage = Storage::open_readonly(db_path)?;
+        let project_id = Self::base_project_id(project_path);
+        // Only a path already registered in this catalog can use the reader.
+        // Copied and first-use projects still go through normal registration.
+        let Some(unique_id) = storage.find_registered_project_id(project_path)? else {
+            return Ok(None);
+        };
+        let mut reader = Self::from_open_storage(
+            project_path.to_path_buf(),
+            storage_path,
+            project_id,
+            unique_id,
+            storage,
+        )?;
+        Ok(reader
+            .try_hydrate_generation_for_cli_search()?
+            .then_some(reader))
+    }
+
+    fn from_open_storage(
+        project_path: PathBuf,
+        storage_path: PathBuf,
+        project_id: String,
+        unique_id: UniqueProjectId,
+        storage: Storage,
+    ) -> Result<Self> {
         // Initialize search engine, configured with the documented `[search]`
         // knobs: `neural_weight` (previously dead config) plus the fragment
         // layer master switch + fusion weight. VAL-CONFIG.
@@ -573,7 +631,7 @@ impl LeIndex {
         let project_config =
             crate::cli::config::ProjectConfig::load(&project_path).unwrap_or_default();
 
-        let instance = Self {
+        Ok(Self {
             project_path,
             storage_path,
             project_id,
@@ -606,16 +664,7 @@ impl LeIndex {
             hydrated_generation: std::sync::atomic::AtomicU64::new(0),
             last_index_coalesced: false,
             write_lock_identity: std::sync::Mutex::new(None),
-        };
-
-        // Restore persisted index stats (if any) so diagnostics can report
-        // accurate totals without requiring a full re-index.
-        let mut instance = instance;
-        if let Err(err) = instance.load_stats_from_storage() {
-            warn!("Failed to load persisted index stats: {err:#}");
-        }
-
-        Ok(instance)
+        })
     }
 
     // ---- Internal helpers ----

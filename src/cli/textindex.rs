@@ -4,6 +4,9 @@
 use crate::search::textsearch::{
     BuildStats, SymbolSpan, TextIndex, build_index, kind_code, list_files,
 };
+use crate::storage::generation::{
+    PdgReader, graph_codec::GraphCodecError, snapshot::with_current_pdg,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -58,45 +61,35 @@ pub fn load(storage: &Path) -> Option<Arc<TextIndex>> {
 /// root (where `<storage>/generations/<CURRENT>` lives); byte ranges come from
 /// the graph nodes and empty ranges are ignored.
 pub fn symbols_from_generation(storage: &Path, root: &Path) -> HashMap<String, Vec<SymbolSpan>> {
-    let Ok(snapshot) = crate::storage::generation::GenerationSnapshot::open(storage) else {
-        return HashMap::new();
-    };
-    let Some(reader) = snapshot.pdg() else {
-        return HashMap::new();
-    };
-    let Ok(pdg) = reader.to_program_dependence_graph() else {
-        return HashMap::new();
-    };
-    symbols_from_pdg(&pdg, root)
+    with_current_pdg(storage, |reader| symbols_from_pdg_layer(reader, root))
+        .ok()
+        .flatten()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
-/// Symbol spans (byte ranges) per root-relative path from an in-memory graph.
-fn symbols_from_pdg(
-    pdg: &crate::graph::pdg::ProgramDependenceGraph,
+/// Project only the immutable node spans; graph edges, lookup indexes and
+/// trigrams do not participate in building this layer.
+fn symbols_from_pdg_layer(
+    reader: &PdgReader,
     root: &Path,
-) -> HashMap<String, Vec<SymbolSpan>> {
+) -> Result<HashMap<String, Vec<SymbolSpan>>, GraphCodecError> {
     let mut out: HashMap<String, Vec<SymbolSpan>> = HashMap::new();
-    for index in pdg.node_indices() {
-        let Some(node) = pdg.get_node(index) else {
+    for index in 0..reader.num_nodes() {
+        let Some(span) = reader.symbol_span(index)? else {
             continue;
         };
-        let (start, end) = node.byte_range;
-        if end <= start {
-            continue;
-        }
-        let path = Path::new(&*node.file_path);
+        let path = Path::new(span.file_path);
         let rel = path.strip_prefix(root).unwrap_or(path);
         let rel = rel.to_string_lossy().replace('\\', "/");
         out.entry(rel).or_default().push(SymbolSpan {
-            start: start as u32,
-            end: end as u32,
-            kind: kind_code(
-                crate::storage::generation::graph_codec::graph_node_type_str(&node.node_type),
-            ),
-            name: node.name.clone(),
+            start: span.start,
+            end: span.end,
+            kind: kind_code(span.kind),
+            name: span.name.to_owned(),
         });
     }
-    out
+    Ok(out)
 }
 
 /// Build (or rebuild) the index for `root` into `storage`.
@@ -207,8 +200,10 @@ mod tests {
     }
 
     #[test]
-    fn test_symbols_from_pdg_relativizes_paths_and_skips_empty_ranges() {
+    fn test_symbols_from_pdg_layer_relativizes_paths_and_skips_empty_ranges() {
         use crate::graph::pdg::{Node, NodeType, ProgramDependenceGraph};
+        use crate::storage::cas::blob::encode_blob;
+        use crate::storage::generation::graph_codec::encode_pdg_v2_from_graph;
         use std::sync::Arc;
 
         let root = Path::new("/proj");
@@ -233,9 +228,15 @@ mod tests {
             language: "rust".to_string(),
         });
 
-        let symbols = symbols_from_pdg(&pdg, root);
+        let (layer, _) = encode_pdg_v2_from_graph(&pdg).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pdg");
+        std::fs::write(&path, encode_blob(&layer)).unwrap();
+        let reader = PdgReader::open(&path).unwrap();
+        let symbols = symbols_from_pdg_layer(&reader, root).unwrap();
         let spans = &symbols["src/a.rs"];
         assert_eq!(spans.len(), 1, "empty ranges are ignored");
+        assert_eq!(spans[0].kind, kind_code("function"));
         assert_eq!(
             (spans[0].name.as_str(), spans[0].start, spans[0].end),
             ("alpha", 3, 40)

@@ -58,6 +58,8 @@ mod node_info;
 mod pruner;
 #[cfg(feature = "storage")]
 mod snapshot;
+#[cfg(feature = "cli")]
+mod sparse_tfidf;
 mod staged_retrieval;
 mod token_index;
 mod vector_impl;
@@ -65,6 +67,8 @@ mod vector_impl;
 pub use int8_quality::*;
 pub use node_info::*;
 pub use pruner::*;
+#[cfg(feature = "cli")]
+pub(crate) use sparse_tfidf::{SparseTfidfRows, tfidf_doc_ranges};
 pub use staged_retrieval::*;
 pub use vector_impl::*;
 
@@ -753,6 +757,31 @@ impl SearchEngine {
                 embedding.map(|e| (n.node_id.clone(), e))
             })
             .collect()
+    }
+
+    /// Whether any layer can use a neural query vector. A configured
+    /// provider is not a retrieval capability when the selected generation
+    /// has no admissible vectors.
+    #[cfg(feature = "cli")]
+    pub(crate) fn has_searchable_neural_vectors(&self) -> bool {
+        self.neural_vector_index
+            .as_ref()
+            .is_some_and(|index| !index.is_empty())
+            || self
+                .neural_tier_indices
+                .iter()
+                .any(|index| !index.is_empty())
+            || (self.fragment_index_enabled
+                && !self.fragment_refs.is_empty()
+                && self
+                    .fragment_vector_index
+                    .as_ref()
+                    .is_some_and(|index| !index.is_empty()))
+            || self.nodes.iter().any(|node| {
+                node.neural_embedding
+                    .as_ref()
+                    .is_some_and(|row| !row.is_empty())
+            })
     }
 
     /// Check if the index is empty

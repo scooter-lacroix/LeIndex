@@ -4,7 +4,7 @@
 
 use crate::cli::leindex::LeIndex;
 use crate::cli::mcp::McpServer;
-use crate::cli::mcp::output::render_tool_output;
+use crate::cli::mcp::output::{render::render_cli_search, render_tool_output};
 #[cfg(test)]
 use mcp_commands::find_tool_handler;
 use mcp_commands::{
@@ -19,7 +19,7 @@ use anyhow::Context;
 use anyhow::Result as AnyhowResult;
 use clap::{Parser, error::ErrorKind};
 use phase_commands::{PhaseCommandArgs, cmd_phase_impl};
-use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -40,38 +40,44 @@ const POST_INSTALL_STAR_MARKER: &str = ".github-starred";
 const POST_INSTALL_VERSION_MARKER: &str = ".post-install-version";
 const REPO_STAR_ENDPOINT: &str = "user/starred/scooter-lacroix/LeIndex";
 
-/// LeIndex - Code Search and Analysis Engine
-#[derive(Parser, Debug)]
-#[command(name = "leindex")]
-#[command(author = "LeIndex Contributors")]
-#[command(version = env!("CARGO_PKG_VERSION"))]
-#[command(about = "Index, search, and analyze codebases with semantic understanding", long_about = None)]
-#[command(subcommand_required = false)]
-#[command(arg_required_else_help = false)]
-pub struct Cli {
-    /// Path to the project directory
-    #[arg(global = true, long = "project", short = 'p')]
-    pub project_path: Option<PathBuf>,
+// Both parsers use the same global options so the compact parser cannot drift
+// from the canonical one when a flag or default changes.
+macro_rules! cli_with_commands {
+    ($visibility:vis $name:ident, $command:ident) => {
+        /// LeIndex - Code Search and Analysis Engine
+        #[derive(Parser, Debug)]
+        #[command(name = "leindex")]
+        #[command(author = "LeIndex Contributors")]
+        #[command(version = env!("CARGO_PKG_VERSION"))]
+        #[command(about = "Index, search, and analyze codebases with semantic understanding", long_about = None)]
+        #[command(subcommand_required = false)]
+        #[command(arg_required_else_help = false)]
+        $visibility struct $name {
+            /// Path to the project directory
+            #[arg(global = true, long = "project", short = 'p')]
+            pub project_path: Option<PathBuf>,
 
-    /// Enable verbose logging
-    #[arg(global = true, long = "verbose", short = 'v')]
-    pub verbose: bool,
+            /// Enable verbose logging
+            #[arg(global = true, long = "verbose", short = 'v')]
+            pub verbose: bool,
 
-    /// Compatibility flag for some AI tools (defaults to MCP stdio mode)
-    #[arg(long = "stdio")]
-    pub stdio: bool,
+            /// Compatibility flag for some AI tools (defaults to MCP stdio mode)
+            #[arg(long = "stdio")]
+            pub stdio: bool,
 
-    /// Write a lightweight memory summary to PATH on graceful shutdown.
-    ///
-    /// The report is a compact JSON file containing peak RSS and phase-level
-    /// max/sample information. Also enabled by the `LEINDEX_MEMORY_REPORT`
-    /// environment variable (the CLI flag takes precedence).
-    #[arg(global = true, long = "memory-report", value_name = "PATH")]
-    pub memory_report: Option<PathBuf>,
+            /// Write a lightweight memory summary to PATH on graceful shutdown.
+            ///
+            /// The report is a compact JSON file containing peak RSS and phase-level
+            /// max/sample information. Also enabled by the `LEINDEX_MEMORY_REPORT`
+            /// environment variable (the CLI flag takes precedence).
+            #[arg(global = true, long = "memory-report", value_name = "PATH")]
+            pub memory_report: Option<PathBuf>,
 
-    /// Subcommand to execute
-    #[command(subcommand)]
-    pub command: Option<Commands>,
+            /// Subcommand to execute
+            #[command(subcommand)]
+            pub command: Option<$command>,
+        }
+    };
 }
 
 /// Clap command grammar (`Commands` and its nested action enums).
@@ -79,28 +85,15 @@ pub struct Cli {
 mod cli_commands;
 pub use cli_commands::{Commands, DaemonAction, ServiceAction, ToolCommands};
 
+use cli_commands::{SEARCH_COMMAND_ALIAS, SEARCH_COMMAND_NAME, SearchOnlyCommand};
+
+cli_with_commands!(pub Cli, Commands);
+cli_with_commands!(SearchOnlyCli, SearchOnlyCommand);
+
 impl Cli {
     /// Run the CLI
     pub async fn run(self) -> AnyhowResult<()> {
-        // Initialize logging
-        init_logging_impl(self.verbose);
-
-        // Codex P2 (cleanup.rs:554): `startup_gc` had no production caller;
-        // run it early so stale temp-fallback storage is GC'd on every CLI
-        // run. Safe because `is_locked` probes the cross-process write lock.
-        crate::cli::cleanup::startup_gc();
-
-        // Set up optional memory report tracker.
-        // The tracker observes RSS during execution and writes a compact JSON
-        // summary on drop (graceful shutdown). Also enabled via
-        // LEINDEX_MEMORY_REPORT env var; CLI flag takes precedence.
-        if let Some(path) =
-            crate::cli::memory_report::resolve_report_path(self.memory_report.as_deref())
-        {
-            crate::cli::memory_report::init_tracker(
-                crate::cli::memory_report::MemoryReportTracker::new(path),
-            );
-        }
+        prepare_run(self.verbose, self.memory_report.as_deref());
 
         // Get global project path
         let global_project = self.project_path;
@@ -134,7 +127,7 @@ impl Cli {
                 query,
                 top_k,
                 rerank,
-            } => cmd_search_impl(query, top_k, rerank, global_project).await,
+            } => cmd_search_impl(query, top_k, rerank, global_project),
             Commands::Analyze {
                 query,
                 token_budget,
@@ -257,16 +250,40 @@ impl Cli {
             Commands::Tui { path } => crate::cli::tui::run(path.or(global_project)).await,
         };
 
-        // Write the memory report (if tracking was enabled) before returning.
-        // Rust does not run Drop for statics, so this must be explicit.
-        crate::cli::memory_report::shutdown();
-
-        // Codex P2 (cleanup.rs:554): flush registered temp-fallback storage on
-        // clean exit (lock-aware via `is_locked`).
-        crate::cli::cleanup::flush_registered_temp_cleanups();
+        finish_run();
 
         result
     }
+}
+
+fn prepare_run(verbose: bool, memory_report: Option<&std::path::Path>) {
+    // Initialize logging
+    init_logging_impl(verbose);
+
+    // Codex P2 (cleanup.rs:554): `startup_gc` had no production caller;
+    // run it early so stale temp-fallback storage is GC'd on every CLI
+    // run. Safe because `is_locked` probes the cross-process write lock.
+    crate::cli::cleanup::startup_gc();
+
+    // Set up optional memory report tracker.
+    // The tracker observes RSS during execution and writes a compact JSON
+    // summary on drop (graceful shutdown). Also enabled via
+    // LEINDEX_MEMORY_REPORT env var; CLI flag takes precedence.
+    if let Some(path) = crate::cli::memory_report::resolve_report_path(memory_report) {
+        crate::cli::memory_report::init_tracker(
+            crate::cli::memory_report::MemoryReportTracker::new(path),
+        );
+    }
+}
+
+fn finish_run() {
+    // Write the memory report (if tracking was enabled) before returning.
+    // Rust does not run Drop for statics, so this must be explicit.
+    crate::cli::memory_report::shutdown();
+
+    // Codex P2 (cleanup.rs:554): flush registered temp-fallback storage on
+    // clean exit (lock-aware via `is_locked`).
+    crate::cli::cleanup::flush_registered_temp_cleanups();
 }
 
 #[cfg(unix)]
@@ -318,25 +335,27 @@ fn cmd_daemon_impl(action: Option<DaemonAction>) -> AnyhowResult<()> {
 /// This keeps CLI output clean and token-efficient for LLM consumers while
 /// preserving full diagnostics behind the `--verbose` flag.
 fn init_logging_impl(verbose: bool) {
-    // `--verbose` is an explicit opt-in and outranks the environment. Without
-    // it, honour `RUST_LOG` so the documented `RUST_LOG=debug leindex index .`
-    // (docs/CLI.md) actually takes effect; the pre-`RUST_LOG` form used
-    // `with_max_level`, which silently ignored the variable and left remote
-    // embedding failures invisible except by their coarse `warn!` summary.
-    // Default stays WARN: CLI output remains clean for LLM consumers.
-    let filter = if verbose {
-        tracing_subscriber::EnvFilter::new("debug")
+    let rust_log = (!verbose).then(|| std::env::var("RUST_LOG").ok()).flatten();
+    let _ =
+        tracing::dispatcher::set_global_default(cli_logging_dispatch(verbose, rust_log.as_deref()));
+}
+
+fn cli_logging_dispatch(verbose: bool, rust_log: Option<&str>) -> tracing::Dispatch {
+    // Only a user-supplied directive needs the dynamic EnvFilter. A fixed
+    // level avoids compiling/evaluating a directive in every CLI process.
+    let subscriber = tracing_subscriber::fmt().with_writer(std::io::stderr);
+    if !verbose
+        && let Some(filter) =
+            rust_log.and_then(|value| tracing_subscriber::EnvFilter::builder().parse(value).ok())
+    {
+        return tracing::Dispatch::new(subscriber.with_env_filter(filter).finish());
+    }
+    let level = if verbose {
+        tracing::Level::DEBUG
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+        tracing::Level::WARN
     };
-
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .finish();
-
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    tracing::Dispatch::new(subscriber.with_max_level(level).finish())
 }
 
 fn maybe_complete_post_install_actions(command: &Commands) {
@@ -646,7 +665,7 @@ async fn cmd_index_impl(
 }
 
 /// Search command implementation
-async fn cmd_search_impl(
+fn cmd_search_impl(
     query: String,
     top_k: usize,
     rerank: Option<String>,
@@ -664,14 +683,25 @@ async fn cmd_search_impl(
 
     info!("Searching for: {}", query);
 
-    // Create LeIndex and try to load from storage
-    let mut leindex = LeIndex::new(&canonical_path).context("Failed to create LeIndex instance")?;
-
-    // Load from storage if available
-    if let Err(e) = leindex.load_from_storage() {
-        warn!("Failed to load from storage: {}", e);
-        warn!("Project may not be indexed. Run 'leindex index' first.");
-    }
+    let reader = match LeIndex::try_open_search_reader(&canonical_path) {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::debug!(%error, "Read-only search open failed; trying the normal storage path");
+            None
+        }
+    };
+    let mut leindex = match reader {
+        Some(reader) => reader,
+        None => {
+            let mut leindex =
+                LeIndex::new(&canonical_path).context("Failed to create LeIndex instance")?;
+            if let Err(error) = leindex.load_from_storage() {
+                warn!("Failed to load from storage: {}", error);
+                warn!("Project may not be indexed. Run 'leindex index' first.");
+            }
+            leindex
+        }
+    };
 
     // Perform search
     let results = leindex
@@ -683,42 +713,16 @@ async fn cmd_search_impl(
     if std::env::var_os("LEINDEX_CLI_SHUTDOWN_DAEMON").is_some() {
         leindex.shutdown_daemon();
     }
+    // Results own their data; release the graph, read lease and caches before
+    // allocating the JSON and rendered output in this one-shot process.
+    drop(leindex);
 
     if results.is_empty() {
         println!("No results found for: {}", query);
         return Ok(());
     }
 
-    // Convert results to JSON value for formatter
-    let results_json: Vec<Value> = results
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "rank": r.rank,
-                "symbol": r.symbol_name,
-                "file_path": r.file_path,
-                "node_id": r.node_id,
-                "score": r.score.overall,
-                "tfidf_score": r.score.tfidf,
-                "neural_score": r.score.neural,
-                "text_score": r.score.text_match,
-                "structural_score": r.score.structural,
-                "context": r.context,
-                "language": r.language,
-            })
-        })
-        .collect();
-
-    // Use the unified CLI renderer so the search output matches the
-    // shape of `leindex tools run leindex.search`.
-    println!(
-        "{}",
-        render_tool_output(
-            "leindex.search",
-            &serde_json::json!(results_json),
-            &serde_json::json!({ "query": &query }),
-        )
-    );
+    println!("{}", render_cli_search(&results, &query));
 
     Ok(())
 }
@@ -962,7 +966,7 @@ async fn cmd_diagnostics_impl(project: Option<PathBuf>) -> AnyhowResult<()> {
     if stale {
         issues.push(serde_json::json!({
             "severity": "warning",
-            "message": "Index may be stale. Call leindex_manage action=index with force_reindex=true for fresh results.",
+            "message": "Index may be stale. Call leindex_manage action=index (incremental) for fresh results.",
         }));
     }
 
@@ -1553,10 +1557,91 @@ fn check_neutral_conflicts(
     Ok(())
 }
 
-/// Main entry point for the CLI
-pub async fn main() -> AnyhowResult<()> {
-    match Cli::try_parse() {
-        Ok(cli) => cli.run().await,
+/// The argument-free and canonical stdio forms need no dynamic command grammar.
+///
+/// Most MCP clients launch one process per session. Building the full clap
+/// tree in each process faults in unrelated subcommands' parser code and help
+/// data even though the process is going to spend its life serving MCP. Keep
+/// this deliberately limited to exact invocations with no option values. All
+/// other invocations (including help, extra flags, and invalid combinations)
+/// go through clap.
+fn canonical_stdio_cli(first: Option<&OsStr>, second: Option<&OsStr>) -> Option<Cli> {
+    let stdio = |arg: &OsStr| arg == "--stdio";
+    let mcp = |arg: &OsStr| arg == "mcp";
+    let (global_stdio, command) = match (first, second) {
+        (None, None) => (false, None),
+        (Some(first), None) if stdio(first) => (true, None),
+        (Some(first), second) if mcp(first) && second.is_none_or(stdio) => (
+            false,
+            Some(Commands::Mcp {
+                stdio: second.is_some(),
+                socket: None,
+                idle_timeout_secs: None,
+            }),
+        ),
+        _ => return None,
+    };
+    Some(Cli {
+        project_path: None,
+        verbose: false,
+        stdio: global_stdio,
+        memory_report: None,
+        command,
+    })
+}
+
+/// Successful searches need only one branch of the command grammar. Avoid
+/// constructing unrelated command arguments/metadata in each short-lived
+/// process. The full parser still owns help, errors and every other command.
+fn parse_search_only(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Cli> {
+    let SearchOnlyCli {
+        project_path,
+        verbose,
+        stdio,
+        memory_report,
+        command,
+    } = SearchOnlyCli::try_parse_from(args).ok()?;
+    let SearchOnlyCommand::Search {
+        query,
+        top_k,
+        rerank,
+    } = command?;
+    Some(Cli {
+        project_path,
+        verbose,
+        stdio,
+        memory_report,
+        command: Some(Commands::Search {
+            query,
+            top_k,
+            rerank,
+        }),
+    })
+}
+
+fn is_search_command_token(arg: &OsStr) -> bool {
+    arg == SEARCH_COMMAND_NAME || arg == SEARCH_COMMAND_ALIAS
+}
+
+fn parse_cli_or_exit() -> Cli {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let second = args.next();
+    let cli = if args.next().is_none()
+        && let Some(cli) = canonical_stdio_cli(first.as_deref(), second.as_deref())
+    {
+        Ok(cli)
+    } else if std::env::args_os()
+        .skip(1)
+        .any(|arg| is_search_command_token(&arg))
+        && let Some(cli) = parse_search_only(std::env::args_os())
+    {
+        Ok(cli)
+    } else {
+        Cli::try_parse()
+    };
+    match cli {
+        Ok(cli) => cli,
         Err(err) => {
             if matches!(
                 err.kind(),
@@ -1567,6 +1652,42 @@ pub async fn main() -> AnyhowResult<()> {
             err.exit()
         }
     }
+}
+
+/// Main entry point for library callers using their own async runtime.
+pub async fn main() -> AnyhowResult<()> {
+    parse_cli_or_exit().run().await
+}
+
+/// Run the process CLI, constructing the shared runtime only for commands
+/// that use it. Search itself is synchronous; optional embedding/reranking
+/// backends start their own reactor if selected. The stdio flag still overrides
+/// the parsed command exactly as in Cli::run.
+pub fn run_process_cli(make_runtime: impl FnOnce() -> tokio::runtime::Runtime) -> AnyhowResult<()> {
+    let cli = parse_cli_or_exit();
+    let Cli {
+        stdio: false,
+        command: Some(command @ Commands::Search { .. }),
+        project_path,
+        verbose,
+        memory_report,
+    } = cli
+    else {
+        return make_runtime().block_on(cli.run());
+    };
+    prepare_run(verbose, memory_report.as_deref());
+    maybe_complete_post_install_actions(&command);
+    let Commands::Search {
+        query,
+        top_k,
+        rerank,
+    } = command
+    else {
+        unreachable!("already matched a Search command");
+    };
+    let result = cmd_search_impl(query, top_k, rerank, project_path);
+    finish_run();
+    result
 }
 
 #[cfg(test)]

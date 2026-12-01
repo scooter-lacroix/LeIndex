@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::graph::trigram::TrigramIndex;
 
@@ -1026,10 +1026,6 @@ impl SerializablePDG {
         self.restore_precision_symbols(&mut pdg);
         Self::rebuild_name_file_index(&mut pdg);
 
-        if pdg.trigram_index.is_empty() {
-            pdg.rebuild_trigram_index();
-        }
-
         Ok(pdg)
     }
 
@@ -1225,9 +1221,8 @@ pub struct ProgramDependenceGraph {
     ///
     /// Maps 3-character substrings to sets of node indices, enabling
     /// `fuzzy_find_node` to skip nodes that share no trigrams with the query.
-    /// Built lazily on first fuzzy search, or eagerly during indexing.
-    /// Persisted alongside the PDG in SQLite.
-    trigram_index: TrigramIndex,
+    /// Built on first use or installed from a legacy SQLite cache.
+    trigram_index: OnceLock<TrigramIndex>,
 
     /// Process-unique revision of the node set. Assigned when the graph is
     /// created and replaced with a fresh value on every node mutation, so two
@@ -1296,7 +1291,7 @@ impl ProgramDependenceGraph {
             communities: HashMap::default(),
             precision_symbols: HashSet::default(),
             name_file_index: HashMap::default(),
-            trigram_index: TrigramIndex::new(),
+            trigram_index: OnceLock::new(),
             revision: next_revision(),
             name_corpus: Mutex::new(None),
         }
@@ -1384,13 +1379,11 @@ impl ProgramDependenceGraph {
 
     /// Add a node to the graph, returning its stable `NodeId`.
     pub fn add_node(&mut self, node: Node) -> NodeId {
-        let name = node.name.clone();
-        let node_id_str = node.id.clone();
-        let file_path = Arc::clone(&node.file_path);
-        let id = self.add_node_without_trigrams(node);
-        // Update trigram index incrementally
-        self.trigram_index
-            .add_node(id, &name, &node_id_str, &file_path);
+        let id = self.add_node_to_primary_indexes(node);
+        if let Some(index) = self.trigram_index.get_mut() {
+            let node = &self.graph[id];
+            index.add_node(id, &node.name, &node.id, &node.file_path);
+        }
         id
     }
 
@@ -1407,13 +1400,14 @@ impl ProgramDependenceGraph {
     /// Add a node to the graph and every lookup index *except* the trigram
     /// index.
     ///
-    /// Bulk loading uses this: the trigram index costs ~300 posting inserts
-    /// per node, and a persisted copy replaces it wholesale afterwards
-    /// ([`set_trigram_index`](Self::set_trigram_index)), so building it
-    /// incrementally was pure waste (~250 ms per cold start on a 28k-node
-    /// graph). Callers must install or [rebuild](Self::rebuild_trigram_index)
-    /// the trigram index when done.
+    /// Bulk loading uses this to defer building trigram postings until first
+    /// use. An existing trigram index is invalidated instead of updated.
     pub fn add_node_without_trigrams(&mut self, node: Node) -> NodeId {
+        self.trigram_index.take();
+        self.add_node_to_primary_indexes(node)
+    }
+
+    fn add_node_to_primary_indexes(&mut self, node: Node) -> NodeId {
         let symbol = node.id.clone();
         let name = node.name.clone();
         let lower = name.to_lowercase();
@@ -1512,9 +1506,9 @@ impl ProgramDependenceGraph {
             self.name_file_index
                 .remove(&(node.name.clone(), node.file_path.to_string()));
 
-            // Update trigram index
-            self.trigram_index
-                .remove_node(node_id, &node.name, &node.id, &node.file_path);
+            if let Some(index) = self.trigram_index.get_mut() {
+                index.remove_node(node_id, &node.name, &node.id, &node.file_path);
+            }
 
             Some(node)
         } else {
@@ -1579,6 +1573,7 @@ impl ProgramDependenceGraph {
     /// An optional mutable reference to the node if it exists.
     pub fn get_node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.touch();
+        self.trigram_index.take();
         self.graph.node_weight_mut(id)
     }
 
@@ -1668,11 +1663,11 @@ impl ProgramDependenceGraph {
         }
         // Trigram index: one batched removal (one compaction walk) instead
         // of one per node, then the per-node re-insert.
-        self.trigram_index.remove_nodes(&moves);
-        for (node_id, name, node_id_str, old_path) in &moves {
-            let _ = old_path;
-            self.trigram_index
-                .add_node(*node_id, name, node_id_str, new_path);
+        if let Some(index) = self.trigram_index.get_mut() {
+            index.remove_nodes(&moves);
+            for (node_id, name, node_id_str, _) in &moves {
+                index.add_node(*node_id, name, node_id_str, new_path);
+            }
         }
         moves.len()
     }
@@ -1699,6 +1694,7 @@ impl ProgramDependenceGraph {
     /// Used for bulk node mutations (e.g., external node normalization).
     pub fn node_weights_mut(&mut self) -> impl Iterator<Item = &mut Node> {
         self.touch();
+        self.trigram_index.take();
         self.graph.node_weights_mut()
     }
 
@@ -1859,12 +1855,15 @@ impl ProgramDependenceGraph {
     // Trigram index access
     // -----------------------------------------------------------------------
 
-    /// Get a reference to the trigram index.
-    ///
-    /// The trigram index is maintained incrementally as nodes are added/removed.
-    /// It can also be rebuilt from scratch with `rebuild_trigram_index()`.
+    /// Build the trigram index on first request, then retain and update it.
     pub fn trigram_index(&self) -> &TrigramIndex {
-        &self.trigram_index
+        self.trigram_index
+            .get_or_init(|| TrigramIndex::build_from_pdg(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigram_index_is_initialized(&self) -> bool {
+        self.trigram_index.get().is_some()
     }
 
     /// Rebuild the trigram index from scratch from all current nodes.
@@ -1872,12 +1871,12 @@ impl ProgramDependenceGraph {
     /// This is useful after bulk operations that bypass `add_node`/`remove_node`,
     /// such as deserialization or loading from storage.
     pub fn rebuild_trigram_index(&mut self) {
-        self.trigram_index = TrigramIndex::build_from_pdg(self);
+        self.set_trigram_index(TrigramIndex::build_from_pdg(self));
     }
 
     /// Set the trigram index (used when loading from storage).
     pub fn set_trigram_index(&mut self, index: TrigramIndex) {
-        self.trigram_index = index;
+        self.trigram_index = OnceLock::from(index);
     }
 }
 

@@ -2,10 +2,23 @@
 //! snapshot, or rebuild it from the PDG, then finalize neural/persist state.
 //! Extracted from the main indexing module to keep it under the line-count gate.
 
+use super::layer_artifacts::{MaterializedSearch, materialize_search_artifacts};
 use crate::cli::index_builder;
 use crate::cli::leindex::LeIndex;
+use crate::search::search::PersistedVectorRows;
 use anyhow::{Context, Result};
+use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Resident layers depend on the consumer. Standalone search never uses the
+/// derived community partition (ranking and result metadata use graph nodes
+/// and edges); resident MCP/library engines still hydrate the full graph.
+#[derive(Clone, Copy)]
+pub(super) enum Hydration {
+    Full,
+    Graph,
+    CliSearch,
+}
 
 /// What a search snapshot yields before the graph is known.
 struct PreparedEngine {
@@ -24,51 +37,192 @@ struct RestoredEngine {
 }
 
 impl LeIndex {
-    pub(crate) fn load_from_storage_inner_at(
+    /// WS4 Task 14: wire the read path (PDG + search engine) onto the leased
+    /// mmap generation when `LEINDEX_FEATURE_GENERATION_READERS` is enabled
+    /// and the project has a current generation.
+    ///
+    /// Returns `Ok(true)` when the read path is served from the generation
+    /// (or was already wired on a previous call), `Ok(false)` when the flag is
+    /// off or no generation exists (the caller falls back to the legacy
+    /// heap-mirror path). The returned snapshot is retained on `self` so its
+    /// [`GenerationLease`](crate::storage::generation::lease::GenerationLease) keeps the generation's CAS blobs pinned for the
+    /// lifetime of this process.
+    pub(crate) fn try_hydrate_from_generation(&mut self) -> Result<bool> {
+        self.try_hydrate_from_generation_inner(Hydration::Full)
+    }
+
+    /// Graph-only variant: hydrate the PDG from the leased generation WITHOUT
+    /// restoring the search engine (snapshot + embedding mmaps). Graph-only
+    /// tools (read-symbol, symbol-lookup, project-map) never query the search
+    /// engine, so paying ~1s of artifact restoration per cold call was pure
+    /// added latency.
+    pub(crate) fn try_hydrate_generation_pdg_only(&mut self) -> Result<bool> {
+        if self.pdg.is_some() {
+            return Ok(true);
+        }
+        self.try_hydrate_from_generation_inner(Hydration::Graph)
+    }
+
+    pub(in crate::cli::leindex) fn try_hydrate_generation_for_cli_search(
         &mut self,
-        pdg_only: bool,
+    ) -> Result<bool> {
+        self.try_hydrate_from_generation_inner(Hydration::CliSearch)
+    }
+
+    fn try_hydrate_from_generation_inner(&mut self, hydration: Hydration) -> Result<bool> {
+        let pdg_only = matches!(hydration, Hydration::Graph);
+        if !crate::feature_flags::FeatureFlag::GenerationReaders.is_enabled() {
+            return Ok(false);
+        }
+        if pdg_only && self.pdg.is_some() {
+            return Ok(true);
+        }
+        if self.generation_snapshot.is_some() {
+            return Ok(true);
+        }
+        let Some(storage_path) =
+            crate::cli::leindex::resolve_existing_storage_path(&self.project_path)
+        else {
+            return Ok(false);
+        };
+        let Some(generation) =
+            crate::storage::generation::lease::read_current_generation(&storage_path)
+        else {
+            return Ok(false);
+        };
+        // Check whether a CAS manifest exists for this generation. Legacy
+        // layouts (pre-migration full-copy) write a CURRENT file but do not
+        // have a manifest. In that case gracefully fall back to the legacy
+        // heap-mirror path instead of erroring.
+        let manifest_path = storage_path
+            .join(crate::storage::generation::lease::GENERATIONS_DIR)
+            .join(generation.to_string())
+            .join(crate::storage::generation::lease::MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Ok(false);
+        }
+        let mut snapshot = crate::storage::generation::GenerationSnapshot::open_for_hydration(
+            &storage_path,
+            !pdg_only,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open generation snapshot at {}",
+                storage_path.display()
+            )
+        })?;
+        let generation_db = crate::storage::schema::Storage::open_readonly(snapshot.db_path())?;
+        // Artifact path points at the snapshot's temp dir. The Search /
+        // Embedder / Tfidf / Neural / Fragments layers come from CAS (D2).
+        // Reuse the decoded Search metadata and the same engine validation
+        // as the mutable-root path; if it fails or a layer is
+        // absent, hydration takes the rebuild path. `persist_artifacts` stays
+        // false — the generation read path never writes legacy artifacts back
+        // into the store.
+        let materialized = if pdg_only {
+            None
+        } else {
+            match materialize_search_artifacts(&mut snapshot) {
+                Ok(search) => search,
+                Err(error) => {
+                    warn!(%error, "Search layer materialization failed; rebuilding search from the graph");
+                    None
+                }
+            }
+        };
+        snapshot.release_vector_layers();
+        let artifact_path = snapshot
+            .db_path()
+            .parent()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| storage_path.clone());
+        // D4: hydrate the graph from the Pdg layer when the leased generation
+        // carries a v2 layer (the only kind this branch publishes). Decode
+        // failure or a missing/v1 layer falls back to the SQL catalog in the
+        // generation's Db layer — pre-migration generations still keep their
+        // graph rows there.
+        let prebuilt_pdg =
+            snapshot
+                .pdg()
+                .and_then(|reader| match reader.to_program_dependence_graph() {
+                    Ok(pdg) => Some(pdg),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "Generation Pdg layer decode failed; falling back to the SQL catalog"
+                        );
+                        None
+                    }
+                });
+        snapshot.release_pdg_layer();
+        self.load_from_storage_inner_at(
+            hydration,
+            Some(&generation_db),
+            artifact_path,
+            prebuilt_pdg,
+            materialized,
+        )?;
+        self.hydrated_generation
+            .store(snapshot.generation(), std::sync::atomic::Ordering::Release);
+        self.generation_snapshot = Some(snapshot);
+        info!(
+            project = %self.project_path.display(),
+            "Hydrated read path from leased mmap generation"
+        );
+        Ok(true)
+    }
+
+    pub(super) fn load_from_storage_inner_at(
+        &mut self,
+        hydration: Hydration,
         storage_override: Option<&crate::storage::schema::Storage>,
         artifact_path: std::path::PathBuf,
         prebuilt_pdg: Option<crate::graph::pdg::ProgramDependenceGraph>,
+        mut materialized: Option<MaterializedSearch>,
     ) -> Result<()> {
         crate::cli::mcp::request_meta::PROJECT_HYDRATIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pdg_only = matches!(hydration, Hydration::Graph);
         info!(
             "Loading project from storage: {} (pdg_only={})",
             self.project_id, pdg_only
         );
 
-        // The search snapshot does not depend on the graph until it is
-        // *validated* against it, so decode and restore it on another thread
-        // while this one reads the graph out of SQLite. The two halves cost
-        // about the same, so a cold search pays for one of them, not both.
-        let (pdg_loaded, prepared) = std::thread::scope(|scope| {
-            let restoring = (!pdg_only).then(|| {
-                let path = artifact_path.clone();
-                scope.spawn(move || Self::load_snapshot_engine(&path))
-            });
-            // A prebuilt graph (decoded from the generation's Pdg layer, D4)
-            // replaces the SQL catalog read entirely.
-            let pdg_loaded = match prebuilt_pdg {
-                Some(pdg) => Ok(pdg),
-                None => match storage_override {
-                    Some(storage) => crate::storage::pdg_store::load_pdg(storage, &self.project_id),
-                    None => crate::storage::pdg_store::load_pdg(&self.storage, &self.project_id),
-                },
-            };
-            let prepared = restoring.and_then(|handle| handle.join().ok());
-            (pdg_loaded, prepared)
-        });
+        // Overlap snapshot restore with SQLite reads on the legacy path.
+        // The generation path already owns its decoded graph here, so a
+        // restore thread has no work to overlap. Load the snapshot inline
+        // below, after normalizing the graph.
+        let (pdg_loaded, prepared) = if let Some(pdg) = prebuilt_pdg {
+            (Ok(pdg), None)
+        } else {
+            std::thread::scope(|scope| {
+                let parallel_restore = !pdg_only
+                    && materialized
+                        .as_ref()
+                        .is_none_or(|search| search.native_tfidf.is_none());
+                let restoring = parallel_restore.then(|| {
+                    let path = artifact_path.clone();
+                    let ready = materialized.take();
+                    scope.spawn(move || Self::load_snapshot_engine(&path, ready))
+                });
+                let storage = storage_override.unwrap_or(&self.storage);
+                let pdg_loaded = crate::storage::pdg_store::load_pdg(storage, &self.project_id);
+                let prepared = restoring.and_then(|handle| handle.join().ok());
+                (pdg_loaded, prepared)
+            })
+        };
         let mut pdg = pdg_loaded.context("Failed to load PDG from storage")?;
         #[cfg(feature = "community")]
-        if let Err(error) = crate::storage::community_store::load_community_memberships(
-            storage_override.unwrap_or(&self.storage),
-            &self.project_id,
-            crate::graph::community::COMMUNITY_ALGORITHM,
-            crate::graph::community::COMMUNITY_QUALITY,
-            crate::graph::community::COMMUNITY_RESOLUTION,
-            &mut pdg,
-        ) {
+        if !matches!(hydration, Hydration::CliSearch)
+            && let Err(error) = crate::storage::community_store::load_community_memberships(
+                storage_override.unwrap_or(&self.storage),
+                &self.project_id,
+                crate::graph::community::COMMUNITY_ALGORITHM,
+                crate::graph::community::COMMUNITY_QUALITY,
+                crate::graph::community::COMMUNITY_RESOLUTION,
+                &mut pdg,
+            )
+        {
             warn!(%error, "Failed to hydrate persisted community memberships");
         }
         info!(
@@ -90,7 +244,8 @@ impl LeIndex {
             return Ok(());
         }
 
-        let prepared = prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path));
+        let prepared =
+            prepared.unwrap_or_else(|| Self::load_snapshot_engine(&artifact_path, materialized));
         self.hydrate_search_after_pdg_with(pdg, artifact_path, prepared)
     }
 
@@ -105,7 +260,7 @@ impl LeIndex {
             return self.load_from_storage();
         };
         let artifact_path = self.active_storage_path();
-        let prepared = Self::load_snapshot_engine(&artifact_path);
+        let prepared = Self::load_snapshot_engine(&artifact_path, None);
         self.hydrate_search_after_pdg_with(pdg, artifact_path, prepared)
     }
 
@@ -164,16 +319,28 @@ impl LeIndex {
     /// search engine built from them. Pure with respect to `self`, so it can
     /// run beside the graph load; [`Self::install_restored_engine`] validates
     /// the result against the graph afterwards.
-    fn load_snapshot_engine(artifact_path: &std::path::Path) -> PreparedEngine {
-        let persisted_embedder =
-            index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
+    fn load_snapshot_engine(
+        artifact_path: &std::path::Path,
+        mut materialized: Option<MaterializedSearch>,
+    ) -> PreparedEngine {
+        let persisted_embedder = match materialized
+            .as_mut()
+            .and_then(|search| search.native_tfidf.as_mut())
+        {
+            Some(native) => native.embedder.take(),
+            None => index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
                 .ok()
-                .flatten();
+                .flatten(),
+        };
         // Bind the snapshot so the restore below reads one consistent config
         // even if a reload lands mid-operation.
         let config = crate::config::LeIndexConfig::load_cached();
-        let restored =
-            Self::restore_engine_from_snapshot(artifact_path, persisted_embedder.as_ref(), &config);
+        let restored = Self::restore_engine_from_snapshot(
+            artifact_path,
+            persisted_embedder.as_ref(),
+            &config,
+            materialized,
+        );
         PreparedEngine {
             persisted_embedder,
             restored,
@@ -184,17 +351,41 @@ impl LeIndex {
         artifact_path: &std::path::Path,
         persisted_embedder: Option<&index_builder::TfIdfEmbedder>,
         config: &crate::config::LeIndexConfig,
+        materialized: Option<MaterializedSearch>,
     ) -> Option<RestoredEngine> {
-        let snapshot = index_builder::try_load_search_snapshot_from_storage(artifact_path)?;
-        let tfidf_mmap = index_builder::try_load_mmap_embeddings_from_storage(artifact_path)?;
+        let (snapshot, sparse_tfidf) = match materialized {
+            Some(search) => (
+                search.snapshot,
+                search.native_tfidf.map(|native| native.rows),
+            ),
+            None => (
+                index_builder::try_load_search_snapshot_from_storage(artifact_path)?,
+                None,
+            ),
+        };
+        let native_tfidf = sparse_tfidf.is_some();
+        let tfidf_rows: Arc<dyn PersistedVectorRows> = match sparse_tfidf {
+            Some(rows) => Arc::new(rows),
+            None => Arc::new(index_builder::try_load_mmap_embeddings_from_storage(
+                artifact_path,
+            )?),
+        };
         persisted_embedder?;
 
         #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
-        let neural_mmap =
+        // Native rows only come from a private temp directory with no
+        // optional vector sidecars; legacy and compatibility restore still
+        // discover and validate all their configured layers.
+        let neural_mmap = if native_tfidf {
+            None
+        } else {
             index_builder::try_load_neural_mmap_embeddings_from_storage(artifact_path)
-                .map(std::sync::Arc::new);
+                .map(std::sync::Arc::new)
+        };
         #[cfg(not(any(feature = "onnx", feature = "remote-embeddings")))]
         let neural_mmap: Option<std::sync::Arc<crate::search::vector::MmapEmbeddingIndex>> = None;
+        #[cfg(not(any(feature = "onnx", feature = "remote-embeddings")))]
+        let _ = config;
 
         // MRL sidecar tiers are independent stores, NOT a projection of the
         // canonical file: under a fixed sub-native Matryoshka policy every row is
@@ -214,8 +405,9 @@ impl LeIndex {
         #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
         let neural_tier_mmaps: Vec<
             std::sync::Arc<crate::search::vector::MmapEmbeddingIndex>,
-        > = if config.indexing.embeddings.effective_matryoshka()
-            == crate::config::MatryoshkaSetting::Off
+        > = if native_tfidf
+            || config.indexing.embeddings.effective_matryoshka()
+                == crate::config::MatryoshkaSetting::Off
         {
             Vec::new()
         } else {
@@ -237,10 +429,14 @@ impl LeIndex {
         // Fragment layer (Task 5, invariant 8): thread the fragment mmap + id
         // list into the restore call. `fragment_layer_is_valid` rejects stale
         // roots, so a mismatched artifact can never poison the node-level path.
-        let (fragment_mmap, fragment_ids, fragment_store) = Self::load_validated_fragment_layer(
-            artifact_path,
-            snapshot.fragment_root_hash.as_deref(),
-        );
+        let (fragment_mmap, fragment_ids, fragment_store) = if native_tfidf {
+            (None, None, Ok(None))
+        } else {
+            Self::load_validated_fragment_layer(
+                artifact_path,
+                snapshot.fragment_root_hash.as_deref(),
+            )
+        };
 
         let (pdg_nodes, pdg_edges, pdg_fingerprint) = (
             snapshot.pdg_nodes,
@@ -248,27 +444,13 @@ impl LeIndex {
             snapshot.pdg_fingerprint.clone(),
         );
         let mut engine = Self::configured_search_engine();
-        // B1.6: node embeddings carry whatever dimension the generation that
-        // wrote them used (remote override/measured, or the local model's
-        // 1024 after a pre-success local fallback). Validate against the
-        // PERSISTED neural mmap header so a generation is never rejected for
-        // disagreeing with today's config; config only applies when nothing
-        // is persisted.
-        #[cfg(feature = "remote-embeddings")]
-        let configured_neural_dim = config
-            .indexing
-            .embeddings
-            .resolved_remote()
-            .and_then(|remote| remote.remote_dimension);
-        #[cfg(not(feature = "remote-embeddings"))]
-        let configured_neural_dim = None;
-        let expected_neural_dim = neural_mmap
-            .as_ref()
-            .map(|mmap| mmap.dimension() as usize)
-            .or(configured_neural_dim);
+        // A canonical neural mmap supplies its own measure of width. With
+        // no canonical mmap there is no dimension to verify here; tiers are
+        // validated separately.
+        let expected_neural_dim = neural_mmap.as_ref().map(|mmap| mmap.dimension() as usize);
         match engine.restore_from_search_snapshot(
             snapshot,
-            std::sync::Arc::new(tfidf_mmap),
+            tfidf_rows,
             neural_mmap,
             neural_tier_mmaps,
             fragment_mmap,
@@ -323,37 +505,8 @@ impl LeIndex {
         }
         self.search_engine = restored.engine;
 
-        #[cfg(feature = "onnx")]
-        {
-            // B1: the query-time embedder follows the same ladder as index
-            // construction and enrichment — remote endpoint first (helper
-            // logs its own degradation), then local ONNX, never hard-failing.
-            // `self.search_engine` is already the restored engine (assigned
-            // just above), so passing it lets the gate count the sidecar rows
-            // this graph's node IDs can actually reach.
-            #[cfg(feature = "remote-embeddings")]
-            let decision = query_remote_embedder(
-                &tfidf_embedder,
-                artifact_path,
-                &crate::config::LeIndexConfig::load_cached()
-                    .indexing
-                    .embeddings,
-                &self.search_engine,
-            );
-            #[cfg(not(feature = "remote-embeddings"))]
-            let decision = QueryNeuralDecision::FollowLocal;
-
-            let fallback = index_builder::HybridEmbedder::tfidf_only(tfidf_embedder.clone());
-            self.embedder = Some(resolve_query_embedder_from_decision(
-                decision,
-                tfidf_embedder,
-                fallback,
-            ));
-        }
-        #[cfg(not(feature = "onnx"))]
-        {
-            self.embedder = Some(index_builder::HybridEmbedder::tfidf_only(tfidf_embedder));
-        }
+        let embedder = index_builder::HybridEmbedder::tfidf_only(tfidf_embedder);
+        self.embedder = Some(self.restored_query_embedder(artifact_path, embedder));
 
         if let Err(err) = self.load_stats_from_path(artifact_path) {
             warn!("Failed to load persisted index stats: {err:#}");
@@ -367,6 +520,45 @@ impl LeIndex {
             restored.indexed_count
         );
         true
+    }
+
+    /// A persisted project with no searchable neural rows cannot benefit
+    /// from creating an embedding client (which can initialize HTTP/TLS and
+    /// start a managed service on every load). Keep the configured ladder
+    /// when rows actually exist, or if the local reranker could use the
+    /// selected embedder independently of retrieval.
+    fn restored_query_embedder(
+        &self,
+        artifact_path: &std::path::Path,
+        fallback: index_builder::HybridEmbedder,
+    ) -> index_builder::HybridEmbedder {
+        #[cfg(feature = "onnx")]
+        {
+            let cfg = crate::config::LeIndexConfig::load_cached();
+            let local_rerank =
+                crate::cli::leindex::rerank_effectively_enabled_with_override(&cfg.search)
+                    && crate::cli::leindex::effective_rerank_backend(&cfg.search) != "system-one";
+            if self.search_engine.has_searchable_neural_vectors() || local_rerank {
+                // The configured provider must still match the space of the
+                // stored vectors. Keep all of the existing identity and
+                // tier checks, even if the restored rows are fragments only.
+                let tfidf = fallback.tfidf();
+                #[cfg(feature = "remote-embeddings")]
+                let decision = query_remote_embedder(
+                    tfidf,
+                    artifact_path,
+                    &cfg.indexing.embeddings,
+                    &self.search_engine,
+                );
+                #[cfg(not(feature = "remote-embeddings"))]
+                let decision = QueryNeuralDecision::FollowLocal;
+
+                return resolve_query_embedder_from_decision(decision, tfidf.clone(), fallback);
+            }
+        }
+        #[cfg(not(all(feature = "onnx", feature = "remote-embeddings")))]
+        let _ = artifact_path;
+        fallback
     }
 
     /// Rebuild the TF-IDF search index from the PDG. Reuses a persisted embedder
@@ -439,42 +631,7 @@ impl LeIndex {
         // to keep this function under the CCN-15 gate.
         self.restore_fragment_layer_from_snapshot(artifact_path);
 
-        // VAL-ONNX-001: upgrade to a neural-capable embedder for query time.
-        // B1: ladder mirrors construction/enrichment — remote endpoint first,
-        // then local ONNX, never hard-failing.
-        #[cfg(feature = "onnx")]
-        {
-            if let Some(tfidf) =
-                index_builder::TfIdfEmbedder::load_from_artifact_path(artifact_path)
-                    .ok()
-                    .flatten()
-            {
-                // `restore_persisted_neural_embeddings` above has already run,
-                // so `self.search_engine` holds this generation's nodes and the
-                // gate can count which sidecar rows they actually reach.
-                #[cfg(feature = "remote-embeddings")]
-                let decision = query_remote_embedder(
-                    &tfidf,
-                    artifact_path,
-                    &crate::config::LeIndexConfig::load_cached()
-                        .indexing
-                        .embeddings,
-                    &self.search_engine,
-                );
-                #[cfg(not(feature = "remote-embeddings"))]
-                let decision = QueryNeuralDecision::FollowLocal;
-
-                self.embedder = Some(resolve_query_embedder_from_decision(
-                    decision, tfidf, embedder,
-                ));
-            } else {
-                self.embedder = Some(embedder);
-            }
-        }
-        #[cfg(not(feature = "onnx"))]
-        {
-            self.embedder = Some(embedder);
-        }
+        self.embedder = Some(self.restored_query_embedder(artifact_path, embedder));
 
         if persist_artifacts && let Some(embedder) = &self.embedder {
             // The rebuild path only runs when the snapshot identity
@@ -1017,6 +1174,58 @@ mod tests {
     }
 
     #[test]
+    fn test_decoded_search_restores_without_rereading_compatibility_marker() {
+        use crate::search::{ranking::QueryType, search::SearchQuery};
+
+        let project = tempfile::tempdir().expect("snapshot fixture");
+        persist_fixture(project.path(), 768);
+        let dir = project.path().join(".leindex");
+        let search = index_builder::try_load_search_snapshot_from_storage(&dir).unwrap();
+        let config = crate::config::LeIndexConfig::default();
+        let tfidf =
+            index_builder::TfIdfEmbedder::build(&[("sample.rs".into(), "fn sample() {}".into())]);
+        let mut legacy = LeIndex::restore_engine_from_snapshot(&dir, Some(&tfidf), &config, None)
+            .expect("legacy restore uses the compatibility marker");
+
+        std::fs::remove_file(dir.join("search_snapshot.bin")).unwrap();
+        assert!(LeIndex::restore_engine_from_snapshot(&dir, Some(&tfidf), &config, None).is_none());
+        let mut reused = LeIndex::restore_engine_from_snapshot(
+            &dir,
+            Some(&tfidf),
+            &config,
+            Some(MaterializedSearch {
+                snapshot: search,
+                native_tfidf: None,
+            }),
+        )
+        .expect("validated metadata is already in memory; no marker read is needed");
+
+        assert_eq!(legacy.indexed_count, reused.indexed_count);
+        assert_eq!(
+            legacy.engine.collect_neural_embeddings(),
+            reused.engine.collect_neural_embeddings()
+        );
+        let query = SearchQuery {
+            query: "sample".into(),
+            top_k: 1,
+            token_budget: None,
+            semantic: false,
+            expand_context: false,
+            query_embedding: None,
+            query_neural_embedding: None,
+            threshold: None,
+            query_type: Some(QueryType::Exact),
+        };
+        let expected = legacy.engine.search(query.clone()).unwrap();
+        let results = reused.engine.search(query).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            bincode::serialize(&results).unwrap(),
+            bincode::serialize(&expected).unwrap()
+        );
+    }
+
+    #[test]
     fn test_persisted_local_1024_generation_hydrates_under_preset_768_config() {
         let project = tempfile::tempdir().expect("snapshot fixture");
         persist_fixture(project.path(), 1024);
@@ -1036,6 +1245,7 @@ mod tests {
             &project.path().join(".leindex"),
             Some(&tfidf),
             &config,
+            None,
         )
         .expect("persisted 1024-dim generation must hydrate, not loop on a TF-IDF rebuild");
         let neural = restored.engine.collect_neural_embeddings();
@@ -1552,6 +1762,7 @@ mod tests {
             &project.path().join(".leindex"),
             Some(&tfidf),
             &config,
+            None,
         )
         .expect("preset dimension must hydrate without falling back to local 1024");
         assert_eq!(restored.indexed_count, 1);

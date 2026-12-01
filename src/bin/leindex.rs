@@ -8,9 +8,9 @@ use leindex::cli::cli;
 // support as the global allocator. This allows engineers to generate detailed
 // heap profiles via `MALLOC_CONF` environment variables.
 //
-// `memprof` is a member of `full` (the default feature set), so every default
-// build — and CI — runs on jemalloc. Profiling itself stays opt-in at RUN time
-// via `MALLOC_CONF`; nothing is sampled unless the operator asks for it.
+// Normal builds use the system allocator; explicitly requesting `memprof`
+// (or `--all-features`) changes the allocator on Unix. With that build,
+// sampling is separately enabled via `MALLOC_CONF`.
 //
 // Unix-only by target: the tikv-jemallocator dependency lives under
 // `[target.'cfg(unix)'.dependencies]` (jemalloc's configure cannot build under
@@ -99,8 +99,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let rt = build_runtime();
-    rt.block_on(cli::main())
+    cli::run_process_cli(build_runtime)
 }
 
 #[cfg(test)]

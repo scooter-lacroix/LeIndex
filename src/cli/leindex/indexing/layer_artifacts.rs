@@ -2,16 +2,16 @@
 //! layers instead of from a per-generation file mirror.
 //!
 //! The legacy decoders (`load_snapshot_engine` and the `try_load_*` family)
-//! read fixed file names from a directory. Rather than fork them, the layers
-//! are materialized under those names into the snapshot's own temp directory,
-//! so the generation read path runs the *same* decode and freshness checks as
-//! the mutable-root path:
+//! read fixed file names from a directory. Compatibility artifacts are
+//! materialized under those names in a private temp directory. Search
+//! metadata is decoded once here, then passed to the same restore and
+//! freshness checks as the mutable-root path:
 //!
-//! - `Search` / `Embedder` layers are the verbatim `search_snapshot.bin` /
-//!   `tfidf_embedder.bin` bytes.
+//! - `Search` / `Embedder` layers hold the verbatim legacy file payloads;
+//!   lexical-only restore decodes both directly without writing those files.
 //! - `Tfidf` is sparse `(doc, term, value)` keyed by the Pdg layer's node
-//!   order; it is densified back into the `LIEE` matrix, zero-filling the
-//!   all-zero documents the encoder omitted (lossless: only `0.0` is dropped).
+//!   order. A lexical-only generation keeps those rows mapped directly;
+//!   compatibility restore densifies them into the `LIEE` matrix.
 //! - `Neural` carries a per-row node-id table; rows are re-keyed by node id.
 //! - `Fragments` is the `LIDX-FRG1` bundle of the four fragment artifacts.
 
@@ -21,35 +21,47 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
-use crate::search::search::SearchSnapshot;
+use crate::cli::index_builder::{TfIdfEmbedder, decode_search_snapshot};
+use crate::search::search::{
+    DEFAULT_EMBEDDING_DIMENSION, SearchSnapshot, SparseTfidfRows, tfidf_doc_ranges,
+};
+use crate::search::vector::{MmapError, write_mmap_embedding_rows};
 use crate::storage::generation::migrate::{FRAGMENT_BUNDLE_FILES, decode_fragment_bundle};
-use crate::storage::generation::{GenerationSnapshot, LayerKind, PdgReader};
+use crate::storage::generation::{GenerationSnapshot, LayerKind, TfidfReader};
 
 /// Written last: its presence means the materialization completed.
 const COMPLETION_MARKER: &str = "search_snapshot.bin";
 
-/// Materialize the search layers of `snapshot` into
-/// [`GenerationSnapshot::artifact_dir`]. Idempotent. A generation that lacks
-/// the `Search` or `Embedder` layer (docs-only or pre-layer store) writes
-/// nothing, which leaves hydration on its rebuild-from-graph path.
-pub(super) fn materialize_search_artifacts(snapshot: &GenerationSnapshot) -> Result<()> {
-    let dir = snapshot.artifact_dir();
-    if dir.join(COMPLETION_MARKER).is_file() {
-        return Ok(());
+/// Search metadata from the verified CAS payload and any directly leased
+/// vector rows; dense/neural/fragment compatibility files remain on disk.
+pub(super) struct MaterializedSearch {
+    pub(super) snapshot: SearchSnapshot,
+    pub(super) native_tfidf: Option<NativeTfidf>,
+}
+
+pub(super) struct NativeTfidf {
+    pub(super) rows: SparseTfidfRows,
+    pub(super) embedder: Option<TfIdfEmbedder>,
+}
+
+/// Materialize compatibility files in [`GenerationSnapshot::artifact_dir`]
+/// and return the decoded search metadata. A generation missing Search or
+/// Embedder layers writes nothing, leaving the rebuild-from-graph path intact.
+pub(super) fn materialize_search_artifacts(
+    snapshot: &mut GenerationSnapshot,
+) -> Result<Option<MaterializedSearch>> {
+    if use_native_tfidf(snapshot) {
+        return decode_native_search(snapshot);
     }
+    let dir = snapshot.artifact_dir();
     let (Some(search), Some(embedder)) = (
         snapshot.layer_bytes(LayerKind::Search)?,
         snapshot.layer_bytes(LayerKind::Embedder)?,
     ) else {
-        return Ok(());
+        return Ok(None);
     };
-    let parsed: SearchSnapshot =
-        bincode::deserialize(&search).context("decode Search layer snapshot")?;
-    let pdg = snapshot
-        .pdg()
-        .context("generation has no Pdg layer to key the vector layers by")?;
-    let node_ids = pdg_node_ids(pdg)?;
-
+    let parsed = decode_search_snapshot(&search).context("decode Search layer snapshot")?;
+    let node_ids = pdg_node_ids(snapshot)?;
     write_tfidf_matrix(snapshot, &parsed, &node_ids, dir)?;
     #[cfg(any(feature = "onnx", feature = "remote-embeddings"))]
     write_neural_matrix(snapshot, &node_ids, dir)?;
@@ -61,12 +73,49 @@ pub(super) fn materialize_search_artifacts(snapshot: &GenerationSnapshot) -> Res
         nodes = parsed.indexed_nodes,
         "Materialized search artifacts from generation layers"
     );
-    Ok(())
+    Ok(Some(MaterializedSearch {
+        snapshot: parsed,
+        native_tfidf: None,
+    }))
+}
+
+fn decode_native_search(snapshot: &mut GenerationSnapshot) -> Result<Option<MaterializedSearch>> {
+    let (Some(parsed), Some(embedder)) = (
+        snapshot.with_layer_payload(LayerKind::Search, decode_search_snapshot)?,
+        snapshot.with_layer_payload(LayerKind::Embedder, TfIdfEmbedder::decode_persisted)?,
+    ) else {
+        return Ok(None);
+    };
+    let parsed = parsed.context("decode Search layer snapshot")?;
+    let (reader, lease) = snapshot
+        .take_tfidf_layer()
+        .context("generation has no Tfidf layer")?;
+    let node_ids = pdg_node_ids(snapshot)?;
+    let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
+    let rows = SparseTfidfRows::new(reader, lease, &node_ids, ids).map_err(anyhow::Error::msg)?;
+    Ok(Some(MaterializedSearch {
+        snapshot: parsed,
+        // Like the legacy file loader, an invalid embedder falls through to
+        // rebuilding the lexical engine from the graph.
+        native_tfidf: Some(NativeTfidf {
+            rows,
+            embedder: embedder.ok().flatten(),
+        }),
+    }))
+}
+
+fn use_native_tfidf(snapshot: &GenerationSnapshot) -> bool {
+    let manifest = snapshot.manifest();
+    !crate::storage::generation::manifest_has_neural_vectors(manifest)
+        && !manifest.layers.contains_key(&LayerKind::Fragments)
 }
 
 /// Node id strings in layer order: the vector layers address documents by the
 /// position of the node in the (id-sorted) Pdg layer.
-fn pdg_node_ids(pdg: &PdgReader) -> Result<Vec<String>> {
+fn pdg_node_ids(snapshot: &GenerationSnapshot) -> Result<Vec<String>> {
+    let pdg = snapshot
+        .pdg()
+        .context("generation has no Pdg layer to key the vector layers by")?;
     (0..pdg.num_nodes())
         .map(|index| {
             let node = pdg.node_full(index)?;
@@ -86,37 +135,43 @@ fn write_tfidf_matrix(
     dir: &Path,
 ) -> Result<()> {
     let tfidf = snapshot.tfidf().context("generation has no Tfidf layer")?;
+    let ids = parsed.nodes.iter().map(|node| node.node_id.as_str());
+    write_sparse_tfidf_matrix(tfidf, ids, node_ids, &dir.join("embeddings.bin"))
+}
+
+fn write_sparse_tfidf_matrix<'a>(
+    tfidf: &TfidfReader,
+    ids: impl ExactSizeIterator<Item = &'a str> + Clone,
+    node_ids: &[String],
+    path: &Path,
+) -> Result<()> {
     let dimension = tfidf.num_terms();
-    if dimension == 0 {
-        bail!("Tfidf layer is empty; nothing to densify");
+    if dimension != DEFAULT_EMBEDDING_DIMENSION {
+        bail!("Tfidf layer has dimension {dimension}, expected {DEFAULT_EMBEDDING_DIMENSION}");
     }
-    let doc_of: HashMap<&str, u32> = node_ids
+    let doc_of: HashMap<&str, usize> = node_ids
         .iter()
         .enumerate()
-        .map(|(doc, id)| (id.as_str(), doc as u32))
+        .map(|(doc, id)| (id.as_str(), doc))
         .collect();
-
-    let mut dense: HashMap<u32, Vec<f32>> = HashMap::new();
-    for entry in tfidf.entries() {
-        let term = entry.term_id as usize;
-        if term >= dimension {
-            bail!("Tfidf term {term} outside dimension {dimension}");
+    let ranges = tfidf_doc_ranges(tfidf, node_ids.len()).map_err(anyhow::Error::msg)?;
+    let mut row_ids = ids.clone();
+    let matrix_dimension = if ids.len() == 0 { 0 } else { dimension };
+    write_mmap_embedding_rows(path, ids, matrix_dimension, None, |_, row| {
+        let id = row_ids
+            .next()
+            .expect("row count comes from the ID iterator");
+        let doc = doc_of.get(id).ok_or_else(|| {
+            MmapError::Corrupt(format!("snapshot node {id} is not in the Pdg layer"))
+        })?;
+        let range = ranges[*doc].clone();
+        row.fill(0.0);
+        for entry in tfidf.entries_in_range(range) {
+            row[entry.term_id as usize] = entry.value;
         }
-        dense
-            .entry(entry.doc_id)
-            .or_insert_with(|| vec![0.0; dimension])[term] = entry.value;
-    }
-
-    let mut rows = Vec::with_capacity(parsed.nodes.len());
-    for node in &parsed.nodes {
-        let doc = doc_of
-            .get(node.node_id.as_str())
-            .with_context(|| format!("snapshot node {} is not in the Pdg layer", node.node_id))?;
-        let row = dense.remove(doc).unwrap_or_else(|| vec![0.0; dimension]);
-        rows.push((node.node_id.clone(), row));
-    }
-    crate::search::vector::write_mmap_embeddings(&dir.join("embeddings.bin"), &rows)
-        .map_err(|error| anyhow::anyhow!("write Tfidf matrix: {error}"))
+        Ok(())
+    })
+    .context("write Tfidf matrix")
 }
 
 /// Rebuild `neural_embeddings.bin` from the Neural layer. A layer with no
@@ -141,7 +196,7 @@ fn write_neural_matrix(
         tracing::warn!("Neural layer is not F32; semantic retrieval disabled for this hydration");
         return Ok(());
     }
-    let mut rows = Vec::with_capacity(neural.count());
+    let mut ids = Vec::with_capacity(neural.count());
     for row in 0..neural.count() {
         let Some(node) = neural.node_id(row) else {
             tracing::warn!("Neural layer has no node-id table; semantic retrieval disabled");
@@ -150,14 +205,19 @@ fn write_neural_matrix(
         let id = node_ids
             .get(node as usize)
             .with_context(|| format!("Neural row {row} references unknown node {node}"))?;
-        rows.push((id.clone(), neural.vector(row).as_f32_slice().to_vec()));
+        ids.push(id.as_str());
     }
-    crate::search::vector::write_mmap_embeddings_with_identity(
+    write_mmap_embedding_rows(
         &dir.join("neural_embeddings.bin"),
-        &rows,
+        ids.into_iter(),
+        if neural.count() == 0 { 0 } else { neural.dim() },
         neural.identity(),
+        |index, row| {
+            row.copy_from_slice(neural.vector(index).as_f32_slice());
+            Ok(())
+        },
     )
-    .map_err(|error| anyhow::anyhow!("write Neural matrix: {error}"))
+    .context("write Neural matrix")
 }
 
 /// Unpack the Fragments bundle. Entry names are checked against the closed
@@ -175,3 +235,7 @@ fn write_fragment_files(snapshot: &GenerationSnapshot, dir: &Path) -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "layer_artifacts_test.rs"]
+mod tests;

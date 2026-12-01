@@ -136,13 +136,10 @@ pub fn load_pdg(storage: &Storage, project_id: &str) -> Result<ProgramDependence
     };
     apply_edges(&mut pdg, &db_id_to_node_id, edges);
 
-    // Try to load persisted trigram index; fall back to rebuilding from nodes.
-    // The trigram index is maintained incrementally via add_node during load,
-    // but loading the persisted version is faster for large PDGs.
-    match load_trigram_index(storage, project_id) {
-        Ok(Some(trigram_idx)) => pdg.set_trigram_index(trigram_idx),
-        // Nodes were bulk-loaded without trigrams; build them once.
-        _ => pdg.rebuild_trigram_index(),
+    // Honor a valid legacy trigram cache. When it is absent or invalid,
+    // build the derived postings only if a caller asks for fuzzy lookup.
+    if let Ok(Some(index)) = load_trigram_index(storage, project_id) {
+        pdg.set_trigram_index(index);
     }
 
     Ok(pdg)
