@@ -423,7 +423,9 @@ function fixturePostinstallIo() {
   const crypto = require('crypto');
   const { EventEmitter } = require('events');
   const { Readable } = require('stream');
-  const { root, options, version } = JSON.parse(process.env.LEINDEX_INSTALLER_FIXTURE);
+  const { root: fixturePath, options, version, packageVersion } = JSON.parse(process.env.LEINDEX_INSTALLER_FIXTURE);
+  // Node resolves the entry script's real path (/private/var on macOS).
+  const root = fs.realpathSync(fixturePath);
   Object.defineProperty(process, 'platform', { value: options.platform || 'linux' });
   Object.defineProperty(process, 'arch', { value: options.arch || 'x64' });
   const windows = process.platform === 'win32';
@@ -530,10 +532,14 @@ function fixturePostinstallIo() {
       return Buffer.alloc(0);
     }
     if (command === 'cargo') {
-      assert.deepStrictEqual(args, ['install', 'leindex', '--version', `=${version}`, '--force', '--features', 'onnx']);
+      const cargoRoot = args[5];
+      assert.deepStrictEqual(args, ['install', 'leindex', '--version', `=${packageVersion}`, '--root', cargoRoot, '--features', 'onnx']);
       assert(options.freshCargo, 'unexpected Cargo fallback');
+      assert.strictEqual(path.basename(cargoRoot), 'cargo-root');
+      assert.strictEqual(path.dirname(path.dirname(cargoRoot)), root);
+      assert.notStrictEqual(cargoRoot, process.env.CARGO_HOME);
       trace('/cargo');
-      const cargoBin = path.join(process.env.CARGO_HOME, 'bin');
+      const cargoBin = path.join(cargoRoot, 'bin');
       fs.mkdirSync(cargoBin, { recursive: true });
       fs.writeFileSync(path.join(cargoBin, binary), `leindex ${options.wrongCargoVersion ? '0.0.1' : version}\n`);
       if (!windows && !options.noCargoDaemon) fs.writeFileSync(path.join(cargoBin, 'leindexd'), 'cargo daemon');
@@ -570,7 +576,7 @@ function fixturePostinstallIo() {
 function runPostinstallFixture(options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leindex-postinstall-'));
   try {
-    const version = pkg.version;
+    const version = options.releaseVersion || pkg.version;
     const windows = options.platform === 'win32';
     const binary = windows ? 'bin/leindex.exe' : 'bin/leindex';
     const daemon = 'bin/leindexd';
@@ -582,12 +588,14 @@ function runPostinstallFixture(options) {
     };
     const before = {
       ...wrappers,
-      ...(!options.fresh ? { [binary]: options.current ? `leindex ${version}\n` : 'leindex 1.0.0\n' } : {}),
+      ...(!options.fresh ? { [binary]: options.existingVersion ? `leindex ${options.existingVersion}\n` : options.current ? `leindex ${pkg.version}\n` : 'leindex 1.0.0\n' } : {}),
       ...(!windows && !options.fresh && !options.noDaemon ? { [daemon]: 'old daemon' } : {}),
       ...(!options.fresh && !options.noAssets ? { [runtime]: 'old runtime' } : {}),
     };
-    const entry = path.join(root, 'install.js');
-    const preload = path.join(root, 'preload.js');
+    const fixturePath = options.aliasPath ? path.join(root, 'fixture-alias') : root;
+    if (options.aliasPath) fs.symlinkSync(root, fixturePath, 'dir');
+    const entry = path.join(fixturePath, 'install.js');
+    const preload = path.join(fixturePath, 'preload.js');
     fs.copyFileSync(installJsPath, entry);
     fs.copyFileSync(path.join(__dirname, 'package.json'), path.join(root, 'package.json'));
     fs.writeFileSync(preload, `(${fixturePostinstallIo.toString()})();`);
@@ -597,15 +605,20 @@ function runPostinstallFixture(options) {
       fs.writeFileSync(dst, contents);
     }
 
+    const cargoHome = path.join(root, 'fixture-cargo');
+    const existingCargoBinary = path.join(cargoHome, binary);
+    fs.mkdirSync(path.dirname(existingCargoBinary), { recursive: true });
+    fs.writeFileSync(existingCargoBinary, 'user-owned Cargo install');
     const env = {
       ...process.env,
-      CARGO_HOME: path.join(root, 'fixture-cargo'),
-      LEINDEX_INSTALLER_FIXTURE: JSON.stringify({ root, options, version }),
+      CARGO_HOME: cargoHome,
+      LEINDEX_INSTALLER_FIXTURE: JSON.stringify({ root: fixturePath, options, version, packageVersion: pkg.version }),
     };
     delete env.NODE_OPTIONS;
     delete env.LEINDEX_BINARY_CHANNEL;
     delete env.LEINDEX_BINARY_VERSION;
-    if (options.pin) env.LEINDEX_BINARY_VERSION = options.otherPin || version;
+    if (options.pin) env.LEINDEX_BINARY_VERSION = (options.prefixedPin ? 'v' : '') + (options.otherPin || version);
+    if (options.explicitLatest) env.LEINDEX_BINARY_CHANNEL = 'latest';
     const child = spawnSync(process.execPath, ['-r', preload, entry], {
       env, encoding: 'utf8', timeout: 8000,
     });
@@ -616,11 +629,16 @@ function runPostinstallFixture(options) {
     const releaseRequests = events.filter((event) => event.includes('/releases/'));
     assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : 1, child.stdout + child.stderr);
     assert.strictEqual(events.includes('/cargo'), Boolean(options.freshCargo));
+    assert.strictEqual(fs.readFileSync(existingCargoBinary, 'utf8'), 'user-owned Cargo install');
     if (options.replaced) assert(events.includes('/version:staged'));
     if (options.badChecksum || options.missingDaemon) assert(!events.includes('/version:staged'));
     if (options.wrongCargoVersion) assert.match(child.stderr, /Executable version mismatch/);
     if (options.noCargoDaemon) assert.match(child.stderr, /Exact Cargo install did not provide leindexd/);
-    if (options.otherPin) assert.match(child.stderr, /Cargo fallback would install package version/);
+    if (options.otherPin && options.offline) assert.match(child.stderr, /Cargo fallback would install package version/);
+    if (options.mismatchedTag) {
+      assert.match(child.stderr, /GitHub returned release .* expected/);
+      assert(!events.includes('/asset'));
+    }
     if (options.concurrent) assert(events.includes('/concurrent-rejected'));
     if (options.publishFailure) assert.match(child.stderr, /fixture failed final publish/);
 
@@ -666,6 +684,12 @@ const postinstallFixtures = [
   { current: true, noDaemon: true, replaced: true },
   { current: true, noAssets: true, pin: true, replaced: true },
   { current: true, fast: true },
+  { existingVersion: '2.1.0', releaseVersion: '2.1.0', pin: true, prefixedPin: true, fast: true },
+  { current: true, releaseVersion: '2.1.0', pin: true, replaced: true },
+  { current: true, releaseVersion: '2.3.0', explicitLatest: true, replaced: true },
+  { current: true, explicitLatest: true },
+  { current: true, explicitLatest: true, offline: true, fail: true },
+  { current: true, pin: true, otherPin: '2.1.0', mismatchedTag: true, fail: true },
   { current: true, noAssets: true, legacy: true },
   { current: true, noDaemon: true, offline: true },
   { transportFailure: true, fail: true },
@@ -682,7 +706,7 @@ const postinstallFixtures = [
   { fresh: true, offline: true, freshCargo: true, wrongCargoVersion: true, fail: true },
   { fresh: true, offline: true, freshCargo: true, noCargoDaemon: true, fail: true },
   { fresh: true, pin: true, otherPin: '1.9.0', offline: true, fail: true },
-  ...(process.platform !== 'win32' ? [{ danglingRuntime: true, fail: true }] : []),
+  ...(process.platform !== 'win32' ? [{ danglingRuntime: true, fail: true }, { aliasPath: true, replaced: true }] : []),
   { fresh: true, platform: 'win32', pin: true, replaced: true },
   { platform: 'win32', publishFailure: true, fail: true },
   { platform: 'darwin', arch: 'arm64', replaced: true },

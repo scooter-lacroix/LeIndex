@@ -374,7 +374,7 @@ async function downloadText(url) {
 }
 
 function getRequestedRelease() {
-  return process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL || DEFAULT_RELEASE_SELECTOR;
+  return parseReleaseVersion(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL || DEFAULT_RELEASE_SELECTOR);
 }
 
 /**
@@ -404,7 +404,7 @@ function parseReleaseVersion(tagName) {
 async function resolveReleaseConfig(platform, arch, requestedRelease = getRequestedRelease()) {
   const endpoint = requestedRelease === 'latest'
     ? `${GITHUB_API_BASE}/releases/latest`
-    : `${GITHUB_API_BASE}/releases/tags/v${requestedRelease}`;
+    : `${GITHUB_API_BASE}/releases/tags/${encodeURIComponent(`v${requestedRelease}`)}`;
   let release;
 
   try {
@@ -424,6 +424,9 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
   }
 
   const version = parseReleaseVersion(release.tag_name);
+  if (requestedRelease !== DEFAULT_RELEASE_SELECTOR && version !== requestedRelease) {
+    throw new Error(`GitHub returned release ${version}, expected ${requestedRelease}`);
+  }
   const checksumAsset = release.assets.find((asset) => asset.name === 'SHA256SUMS');
 
   if (!checksumAsset) {
@@ -732,16 +735,16 @@ async function installFromBinary(release) {
 }
 
 function parseLeindexVersion(output) {
-  const match = String(output).match(/leindex\s+([0-9]+\.[0-9]+\.[0-9]+)/);
+  const match = String(output).match(/^leindex ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)$/);
   return match ? match[1] : null;
 }
 
-function existingBinaryMatchesPackage(binaryPath) {
+function existingBinaryMatchesVersion(binaryPath, expectedVersion) {
   try {
     const output = readBinaryVersion(binaryPath);
     const version = parseLeindexVersion(output);
     return {
-      ok: version === pkg.version,
+      ok: version === expectedVersion,
       version,
       output,
     };
@@ -811,7 +814,14 @@ async function installLocked() {
   const hadBinary = destinationExists(binaryPath);
   let resolved = null;
   if (hadBinary) {
-    const existing = existingBinaryMatchesPackage(binaryPath);
+    // Leave the ordinary complete postinstall offline. An explicit latest
+    // request, unlike the default fallback, asks to resolve the current tag.
+    const explicitlySelected = Boolean(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL);
+    if (explicitlySelected && selector === DEFAULT_RELEASE_SELECTOR) {
+      resolved = await resolveReleaseConfig(platform, arch, selector);
+    }
+    const expectedVersion = resolved?.version ?? (selector === DEFAULT_RELEASE_SELECTOR ? pkg.version : selector);
+    const existing = existingBinaryMatchesVersion(binaryPath, expectedVersion);
 
     const hasAssets = bundledAssetsComplete();
     const hasDaemon = !needsDaemon || fs.existsSync(daemonPath);
@@ -838,14 +848,14 @@ async function installLocked() {
       console.log(
         `   ⚠ Existing LeIndex binary is stale or unreadable: ${existing.version || existing.output}`
       );
-      console.log(`   Reinstalling binary for package version ${pkg.version}...`);
+      console.log(`   Reinstalling binary for version ${expectedVersion}...`);
     } else {
       // A legacy release cannot restore a missing daemon or runtime.
       const gap = !hasAssets
         ? 'Bundled ORT runtime assets missing'
         : 'Daemon binary (leindexd) missing';
       try {
-        resolved = await resolveReleaseConfig(platform, arch, selector);
+        resolved ??= await resolveReleaseConfig(platform, arch, selector);
       } catch (_) {
         resolveFailed = true;
       }
@@ -910,12 +920,12 @@ async function installLocked() {
       // (VAL-CARGO-005). The retired leindex-embed subcrate is gone, so
       // there is no separate worker crate to install — a second
       // `cargo install leindex-embed` would now fail.
-      execFileSync('cargo', ['install', 'leindex', '--version', `=${pkg.version}`, '--force', '--features', 'onnx'], { stdio: 'inherit' });
-      console.log(`\n   ✓ Installed leindex ${pkg.version} from Cargo`);
-
       await withInstallStaging(async (staging) => {
-        const cargoHome = process.env.CARGO_HOME || path.join(require('os').homedir(), '.cargo');
-        const cargoBin = path.join(cargoHome, 'bin');
+        // Cargo may reuse its download cache, but must not replace executables
+        // in the user's normal installation before validation or rollback.
+        const cargoRoot = path.join(staging, 'cargo-root');
+        execFileSync('cargo', ['install', 'leindex', '--version', `=${pkg.version}`, '--root', cargoRoot, '--features', 'onnx'], { stdio: 'inherit' });
+        const cargoBin = path.join(cargoRoot, 'bin');
         const binary = path.join(staging, binaryName);
         fs.copyFileSync(path.join(cargoBin, binaryName), binary);
         if (process.platform !== 'win32') fs.chmodSync(binary, 0o755);
