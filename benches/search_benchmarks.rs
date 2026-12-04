@@ -19,7 +19,7 @@ use std::hint::black_box;
 
 /// Generate random test vectors
 fn generate_vectors(count: usize, dim: usize) -> Vec<(String, Vec<f32>)> {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
 
     (0..count)
