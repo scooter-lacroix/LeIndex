@@ -137,13 +137,13 @@ fn sorted_unique(mut files: Vec<String>) -> Vec<String> {
     files
 }
 
-fn git_inventory(
+pub(super) fn git_listing(
     root: &Path,
     deadline: Option<Instant>,
-    admit: &impl Fn(&str) -> bool,
-) -> GitInventory {
+    scope: Option<&str>,
+) -> Option<Vec<u8>> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return GitInventory::Absent;
+        return None;
     }
     let mut command = std::process::Command::new("git");
     command
@@ -155,29 +155,46 @@ fn git_inventory(
             "--exclude-standard",
         ])
         .current_dir(root);
-    let Some(raw) = run_captured(command, deadline) else {
+    // Only pass canonical lexical project-relative scopes. Anything else
+    // remains a filter, never an argument that Git could interpret as magic.
+    if let Some(scope) = scope.filter(|s| {
+        !s.as_bytes().contains(&0)
+            && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+            && !Path::new(s).is_absolute()
+    }) {
+        command
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("--")
+            .arg(scope);
+    }
+    run_captured(command, deadline)
+}
+
+pub(super) fn git_relative_paths(raw: &[u8]) -> impl Iterator<Item = &str> {
+    raw.split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        // Non-UTF-8 paths are outside the string-based search contract.
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .filter(|rel| !rel.split('/').any(|seg| seg == ".leindex" || seg == ".git"))
+}
+
+fn git_inventory(
+    root: &Path,
+    deadline: Option<Instant>,
+    admit: &impl Fn(&str) -> bool,
+) -> GitInventory {
+    let Some(raw) = git_listing(root, deadline, None) else {
         return GitInventory::Absent;
     };
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut files: Vec<String> = Vec::new();
     let mut truncation = InventoryTruncation::default();
-    for (index, entry) in raw
-        .split(|b| *b == 0)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-    {
+    for (index, rel) in git_relative_paths(&raw).enumerate() {
         if index % DEADLINE_CHECK_STRIDE == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             truncation.deadline = true;
             return GitInventory::Present(sorted_unique(files), truncation);
         }
-        let Ok(rel) = std::str::from_utf8(entry) else {
-            // Silent, like the walk's per-entry skips: bytes git reports can
-            // never become a candidate, so the listing of matchable files is
-            // complete. Marking the listing truncated would pin `has_more`
-            // forever on any tree holding one such name.
-            continue;
-        };
-        if rel.split('/').any(|seg| seg == ".leindex" || seg == ".git") {
+        if !admit(rel) {
             continue;
         }
         // A tracked or untracked symlink can point anywhere — including
@@ -194,9 +211,7 @@ fn git_inventory(
         {
             continue;
         }
-        if admit(rel) {
-            files.push(rel.to_string());
-        }
+        files.push(rel.to_string());
     }
     GitInventory::Present(sorted_unique(files), truncation)
 }

@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 struct GitFixture {
     temp: TempDir,
+    committed_source_files: usize,
 }
 
 impl GitFixture {
@@ -79,31 +80,53 @@ impl GitFixture {
                 .expect("run git for fixture");
             assert!(output.status.success(), "git {:?} failed", args);
         }
+        fs::write(temp.path().join(".git/info/exclude"), ".leindex/\n")
+            .expect("ignore generated index artifacts");
 
-        if ignored_files > 0 {
-            for source_file in 1..=5 {
-                let path = temp
-                    .path()
-                    .join("src")
-                    .join(format!("dir_{}", source_file % 200))
-                    .join(format!("module_{source_file}.rs"));
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .expect("open tracked change")
-                    .write_all(b"// tracked modification\n")
-                    .expect("write tracked change");
-            }
-            for source_file in 0..5 {
-                fs::write(
-                    temp.path().join(format!("src/untracked_{source_file}.rs")),
-                    "pub fn untracked_benchmark_marker() {}\n",
-                )
-                .expect("write untracked source");
-            }
+        Self {
+            temp,
+            committed_source_files,
         }
+    }
 
-        Self { temp }
+    fn assert_clean(&self) {
+        let output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(self.temp.path())
+            .output()
+            .expect("check benchmark worktree");
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "clean Git status benchmark has a dirty fixture: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn add_live_changes(&self) {
+        for source_file in 1..self.committed_source_files.min(6) {
+            let path = self
+                .temp
+                .path()
+                .join("src")
+                .join(format!("dir_{}", source_file % 200))
+                .join(format!("module_{source_file}.rs"));
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .expect("open tracked change")
+                .write_all(b"// tracked modification\n")
+                .expect("write tracked change");
+        }
+        for source_file in 0..5 {
+            fs::write(
+                self.temp
+                    .path()
+                    .join(format!("src/untracked_{source_file}.rs")),
+                "pub fn untracked_benchmark_marker() {}\n",
+            )
+            .expect("write untracked source");
+        }
     }
 
     fn project_path(&self) -> String {
@@ -189,6 +212,54 @@ fn bench_env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+fn assert_live_tracked_edit(
+    runtime: &Runtime,
+    registry: &Arc<ProjectRegistry>,
+    project_path: &str,
+    source_path: &str,
+) {
+    const MARKER: &str = "LEINDEX_POST_INDEX_EDIT_MARKER";
+    let search = || -> Value {
+        let response = call(
+            runtime,
+            registry,
+            "leindex.text-search",
+            json!({
+                "project_path": project_path,
+                "query": MARKER,
+                "scope": source_path,
+                "allow_partial": false,
+                "tier": "l2",
+            }),
+        );
+        serde_json::from_str(
+            response["content"][0]["text"]
+                .as_str()
+                .expect("live edit search response text"),
+        )
+        .expect("decode live edit search response")
+    };
+
+    let before = search();
+    assert_eq!(before["roots"][0]["indexed"], true, "{before}");
+    assert_eq!(before["complete"], true, "{before}");
+    assert_eq!(before["total_matches"], 0, "{before}");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source_path)
+            .expect("open tracked lib.rs fixture"),
+        "// {MARKER}"
+    )
+    .expect("append marker after indexing");
+    let after = search();
+    assert_eq!(after["roots"][0]["indexed"], true, "{after}");
+    assert_eq!(after["complete"], true, "{after}");
+    assert_eq!(after["total_matches"], 1, "{after}");
+    assert_eq!(after["files"][0]["file"], "src/lib.rs", "{after}");
+    assert_eq!(after["files"][0]["hits"][0]["line"], 2, "{after}");
+}
+
 fn run_performance_gate() {
     let source_files = bench_env_usize("LEINDEX_PERF_SOURCE_FILES", 20_000);
     let ignored_files = bench_env_usize("LEINDEX_PERF_IGNORED_FILES", 20_000);
@@ -203,6 +274,7 @@ fn run_performance_gate() {
     runtime
         .block_on(warm_registry.index_project(Some(&project_path), true))
         .expect("build completed lexical/PDG generation");
+    fixture.assert_clean();
 
     let mut metrics = BTreeMap::new();
 
@@ -250,6 +322,12 @@ fn run_performance_gate() {
         counter_snapshot(),
     );
     metrics.insert("git_status_cold".to_string(), cold_status_metric);
+
+    // Measure search amid post-index churn without dirtying the clean
+    // Git status samples. Freshness is asserted separately after timing.
+    if ignored_files > 0 {
+        fixture.add_live_changes();
+    }
 
     let before = counter_snapshot();
     let before_rss = current_rss_bytes();
@@ -316,6 +394,10 @@ fn run_performance_gate() {
         counter_snapshot(),
     );
     metrics.insert("tfidf_semantic".to_string(), semantic_metric);
+
+    // src/lib.rs is tracked at every fixture size. Verify the same warm
+    // registry sees the new line without affecting latency or RSS samples.
+    assert_live_tracked_edit(&runtime, &warm_registry, &project_path, &source_path);
 
     let report = PerfReport {
         fixture_source_files: source_files,
@@ -418,9 +500,11 @@ fn call(
         "params": { "name": tool_name, "arguments": arguments }
     }))
     .expect("build tool request");
-    runtime
+    let response = runtime
         .block_on(handle_tool_call(registry, &all_tool_handlers(), &request))
-        .expect("MCP tool response")
+        .expect("MCP tool response");
+    assert_eq!(response["isError"], false, "{tool_name}: {response}");
+    response
 }
 
 fn mcp_tool_latency(c: &mut Criterion) {

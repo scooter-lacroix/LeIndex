@@ -2,6 +2,18 @@
 
 All notable changes to the LeIndex project are documented in this file.
 
+## [2.2.1] - 2026-12-01 - Live search and Git status repairs
+
+- Keep edits, additions, and renames visible in warm exact search. Scope file
+  inventory before metadata reads, reuse request-local freshness checks, and
+  avoid a second full inventory walk after a symbol miss.
+- Get live Git status without opening a project index for clean worktrees or
+  worktrees with only untracked changes. Tracked changes still receive
+  graph-only symbol enrichment when an index is available.
+- Check that the clean-status benchmark really uses a clean worktree and that
+  timed calls succeed; introduce real edits after indexing for the search cases.
+  The latency, hydration, and memory limits are unchanged.
+
 ## [2.2.0] - 2026-11-27 - PR #117 review remediation: the five routers, finished
 
 96 commits since `v2.1.5`, spanning eight feature lanes merged into the router

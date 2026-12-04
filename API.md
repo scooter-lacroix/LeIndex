@@ -1,4 +1,4 @@
-# LeIndex API Reference (v2.2.0)
+# LeIndex API Reference (v2.2.1)
 
 ## CLI
 
