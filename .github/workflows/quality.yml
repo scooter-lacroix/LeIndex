@@ -281,7 +281,6 @@ jobs:
   test-coverage:
     name: Test Coverage
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -295,8 +294,9 @@ jobs:
           restore-keys: |
             tarpaulin-cargo-
       - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin || true
+        run: cargo install cargo-tarpaulin
       - name: Run cargo-tarpaulin
+        shell: bash
         run: |
           cargo tarpaulin \
             --workspace \
@@ -333,6 +333,7 @@ jobs:
           restore-keys: |
             flaky-cargo-
       - name: Run tests 5 times to detect flakiness
+        shell: bash
         run: |
           FAIL=0
           for i in 1 2 3 4 5; do

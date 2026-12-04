@@ -412,4 +412,282 @@ assert.strictEqual(
 );
 console.log('  ✓ No retired leindex-embed install/publish forms; executable-name refs allowed\n');
 
-console.log('\n✅ All tests passed!');
+// Run the ordinary package child process. Only network, archive extraction
+// and executable invocations are stubbed; publication uses real files.
+function fixturePostinstallIo() {
+  const assert = require('assert');
+  const fs = require('fs');
+  const path = require('path');
+  const cp = require('child_process');
+  const https = require('https');
+  const crypto = require('crypto');
+  const { EventEmitter } = require('events');
+  const { Readable } = require('stream');
+  const { root, options, version } = JSON.parse(process.env.LEINDEX_INSTALLER_FIXTURE);
+  Object.defineProperty(process, 'platform', { value: options.platform || 'linux' });
+  Object.defineProperty(process, 'arch', { value: options.arch || 'x64' });
+  const windows = process.platform === 'win32';
+  const platform = windows ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
+  const bundleArch = process.arch === 'x64' ? 'x86_64' : 'aarch64';
+  const binary = windows ? 'leindex.exe' : 'leindex';
+  const runtime = windows ? 'onnxruntime.dll'
+    : platform === 'macos' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
+  const asset = `leindex-${version}-${platform}-${bundleArch}${options.legacy ? (windows ? '.exe' : '') : windows ? '.zip' : '.tar.gz'}`;
+  const payload = Buffer.from(options.legacy ? `leindex ${version}\n` : 'archive payload');
+  const requestLog = path.join(root, 'requests');
+  const trace = (event) => fs.appendFileSync(requestLog, event + '\n');
+
+  function assertConcurrentRejected() {
+    const lock = path.join(root, '.leindex-postinstall.lock');
+    const snapshot = () => ({
+      lock: fs.lstatSync(lock).ino,
+      root: fs.readdirSync(root).sort(),
+      bin: fs.readdirSync(path.join(root, 'bin')).sort().map((name) =>
+        [name, fs.readFileSync(path.join(root, 'bin', name), 'utf8')]),
+      lib: fs.readdirSync(path.join(root, 'lib')).sort().map((name) =>
+        [name, fs.readFileSync(path.join(root, 'lib', name), 'utf8')]),
+      requests: fs.readFileSync(requestLog, 'utf8'),
+    });
+    const before = snapshot();
+    const child = cp.spawnSync(process.execPath, [...process.execArgv, process.argv[1]], {
+      env: {
+        ...process.env,
+        LEINDEX_INSTALLER_FIXTURE: JSON.stringify({ root, options: { contender: true }, version }),
+      },
+      encoding: 'utf8', timeout: 4000,
+    });
+    assert.ifError(child.error);
+    assert.strictEqual(child.status, 1, child.stdout + child.stderr);
+    assert.match(child.stderr, /LeIndex install lock exists/);
+    assert.deepStrictEqual(snapshot(), before);
+    trace('/concurrent-rejected');
+  }
+
+  https.get = (url, argument, receive) => {
+    assert(!options.contender, 'blocked contender must not make requests');
+    const request = new EventEmitter();
+    const route = new URL(url);
+    trace(route.pathname);
+    setImmediate(() => {
+      let body;
+      let statusCode = 200;
+      const selector = options.pin ? `tags/v${options.otherPin || version}` : 'latest';
+      if (route.hostname === 'api.github.com' && route.pathname.endsWith(`/releases/${selector}`)) {
+        if (options.concurrent) assertConcurrentRejected();
+        if (options.offline) {
+          request.emit('error', new Error('fixture lookup failure'));
+          return;
+        }
+        body = JSON.stringify({
+          tag_name: `v${version}`,
+          assets: [
+            { name: asset, browser_download_url: 'https://fixture.invalid/asset' },
+            { name: 'SHA256SUMS', browser_download_url: 'https://fixture.invalid/checksums' },
+          ],
+        });
+      } else if (route.hostname === 'fixture.invalid' && route.pathname === '/asset') {
+        statusCode = options.transportFailure ? 503 : 200;
+        body = payload;
+      } else if (route.hostname === 'fixture.invalid' && route.pathname === '/checksums') {
+        const digest = options.badChecksum ? '0'.repeat(64)
+          : crypto.createHash('sha256').update(payload).digest('hex');
+        body = `${digest}  ${asset}\n`;
+      } else {
+        request.emit('error', new Error('unexpected fixture URL: ' + url));
+        return;
+      }
+      const response = options.interrupted && route.pathname === '/asset'
+        ? Readable.from((async function* () {
+          yield payload.subarray(0, 4);
+          throw new Error('fixture interrupted download');
+        })())
+        : Readable.from([body]);
+      response.statusCode = statusCode;
+      response.headers = { 'content-length': Buffer.byteLength(body) };
+      receive(response);
+    });
+    return request;
+  };
+
+  cp.execFileSync = (command, args, config) => {
+    assert(!options.contender, 'blocked contender must not execute commands');
+    const members = [`fixture/bin/${binary}`, `fixture/lib/${runtime}`];
+    if (!windows && !options.missingDaemon) members.push('fixture/bin/leindexd');
+    if ((command === 'tar' && args[0] === 'tzf')
+        || (command === 'powershell' && args[2].includes('OpenRead'))) {
+      return members.map((entry) => `leindex-${entry}\n`).join('');
+    }
+    if ((command === 'tar' && args[0] === 'xzf')
+        || (command === 'powershell' && args[2].startsWith('Expand-Archive'))) {
+      const bundle = path.join(windows ? args[4] : args[3], 'leindex-fixture');
+      fs.mkdirSync(path.join(bundle, 'bin'), { recursive: true });
+      fs.mkdirSync(path.join(bundle, 'lib'));
+      fs.writeFileSync(path.join(bundle, 'bin', binary), `leindex ${options.wrongVersion ? '0.0.1' : version}\n`);
+      if (!windows && !options.missingDaemon) fs.writeFileSync(path.join(bundle, 'bin', 'leindexd'), 'new daemon');
+      const runtimePath = path.join(bundle, 'lib', runtime);
+      if (options.danglingRuntime) fs.symlinkSync(runtime + '.99', runtimePath);
+      else if (!options.missingRuntime) fs.writeFileSync(runtimePath, 'new runtime');
+      return Buffer.alloc(0);
+    }
+    if (command === 'cargo') {
+      assert.deepStrictEqual(args, ['install', 'leindex', '--version', `=${version}`, '--force', '--features', 'onnx']);
+      assert(options.freshCargo, 'unexpected Cargo fallback');
+      trace('/cargo');
+      const cargoBin = path.join(process.env.CARGO_HOME, 'bin');
+      fs.mkdirSync(cargoBin, { recursive: true });
+      fs.writeFileSync(path.join(cargoBin, binary), `leindex ${options.wrongCargoVersion ? '0.0.1' : version}\n`);
+      if (!windows && !options.noCargoDaemon) fs.writeFileSync(path.join(cargoBin, 'leindexd'), 'cargo daemon');
+      return Buffer.alloc(0);
+    }
+    if (args.length === 1 && args[0] === '--version' && command.startsWith(root + path.sep)) {
+      assert.strictEqual(config.env.LEINDEX_SKIP_POST_INSTALL_HOOK, '1');
+      const live = command === path.join(root, 'bin', binary);
+      trace(live ? '/version:live' : '/version:staged');
+      if (!live && !options.legacy && !options.freshCargo) {
+        assert(fs.statSync(path.join(path.dirname(command), '..', 'lib', runtime)).isFile());
+      }
+      return fs.readFileSync(command, 'utf8');
+    }
+    throw new Error('unexpected fixture subprocess: ' + command);
+  };
+
+  cp.execSync = () => { throw new Error('unexpected shell invocation'); };
+
+  if (options.publishFailure) {
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      if (destination === path.join(root, 'bin', binary)) {
+        if (path.basename(source) === binary) throw new Error('fixture failed final publish');
+        if (options.rollbackFailure && path.basename(source).startsWith('backup-')) {
+          throw new Error('fixture failed binary restore');
+        }
+      }
+      return rename(source, destination);
+    };
+  }
+}
+
+function runPostinstallFixture(options) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leindex-postinstall-'));
+  try {
+    const version = pkg.version;
+    const windows = options.platform === 'win32';
+    const binary = windows ? 'bin/leindex.exe' : 'bin/leindex';
+    const daemon = 'bin/leindexd';
+    const runtime = windows ? 'lib/onnxruntime.dll'
+      : options.platform === 'darwin' ? 'lib/libonnxruntime.dylib' : 'lib/libonnxruntime.so';
+    const wrappers = {
+      'bin/mcp-wrapper.js': 'preserve MCP wrapper',
+      'bin/setup-wrapper.js': 'preserve setup wrapper',
+    };
+    const before = {
+      ...wrappers,
+      ...(!options.fresh ? { [binary]: options.current ? `leindex ${version}\n` : 'leindex 1.0.0\n' } : {}),
+      ...(!windows && !options.fresh && !options.noDaemon ? { [daemon]: 'old daemon' } : {}),
+      ...(!options.fresh && !options.noAssets ? { [runtime]: 'old runtime' } : {}),
+    };
+    const entry = path.join(root, 'install.js');
+    const preload = path.join(root, 'preload.js');
+    fs.copyFileSync(installJsPath, entry);
+    fs.copyFileSync(path.join(__dirname, 'package.json'), path.join(root, 'package.json'));
+    fs.writeFileSync(preload, `(${fixturePostinstallIo.toString()})();`);
+    for (const [file, contents] of Object.entries(before)) {
+      const dst = path.join(root, file);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, contents);
+    }
+
+    const env = {
+      ...process.env,
+      CARGO_HOME: path.join(root, 'fixture-cargo'),
+      LEINDEX_INSTALLER_FIXTURE: JSON.stringify({ root, options, version }),
+    };
+    delete env.NODE_OPTIONS;
+    delete env.LEINDEX_BINARY_CHANNEL;
+    delete env.LEINDEX_BINARY_VERSION;
+    if (options.pin) env.LEINDEX_BINARY_VERSION = options.otherPin || version;
+    const child = spawnSync(process.execPath, ['-r', preload, entry], {
+      env, encoding: 'utf8', timeout: 8000,
+    });
+    assert.ifError(child.error);
+    assert.strictEqual(child.status, options.fail ? 1 : 0, child.stdout + child.stderr);
+    const logPath = path.join(root, 'requests');
+    const events = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
+    const releaseRequests = events.filter((event) => event.includes('/releases/'));
+    assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : 1, child.stdout + child.stderr);
+    assert.strictEqual(events.includes('/cargo'), Boolean(options.freshCargo));
+    if (options.replaced) assert(events.includes('/version:staged'));
+    if (options.badChecksum || options.missingDaemon) assert(!events.includes('/version:staged'));
+    if (options.wrongCargoVersion) assert.match(child.stderr, /Executable version mismatch/);
+    if (options.noCargoDaemon) assert.match(child.stderr, /Exact Cargo install did not provide leindexd/);
+    if (options.otherPin) assert.match(child.stderr, /Cargo fallback would install package version/);
+    if (options.concurrent) assert(events.includes('/concurrent-rejected'));
+    if (options.publishFailure) assert.match(child.stderr, /fixture failed final publish/);
+
+    const expected = { ...before };
+    if (options.replaced) {
+      expected[binary] = `leindex ${version}\n`;
+      if (!windows && !options.legacy) expected[daemon] = options.freshCargo ? 'cargo daemon' : 'new daemon';
+      if (!options.legacy && !options.freshCargo) expected[runtime] = 'new runtime';
+      if (options.legacy) {
+        delete expected[daemon];
+        delete expected[runtime];
+      }
+    }
+    if (options.rollbackFailure) delete expected[binary];
+    for (const file of [binary, daemon, runtime, ...Object.keys(wrappers)]) {
+      const dst = path.join(root, file);
+      const bytes = fs.existsSync(dst) ? fs.readFileSync(dst, 'utf8') : undefined;
+      assert.strictEqual(bytes, expected[file], file + ': ' + JSON.stringify(options));
+    }
+
+    const entries = fs.readdirSync(root);
+    const leftovers = entries.filter((name) => name.startsWith('.leindex-install-'));
+    assert.strictEqual(entries.includes('.leindex-postinstall.lock'), Boolean(options.rollbackFailure));
+    assert.strictEqual(leftovers.length, options.rollbackFailure ? 1 : 0);
+    if (options.rollbackFailure) {
+      assert.match(child.stderr, /fixture failed binary restore/);
+      assert.match(child.stderr, /Install lock retained/);
+      const staging = path.join(root, leftovers[0]);
+      const backups = fs.readdirSync(staging).filter((name) => name.startsWith('backup-'));
+      assert.strictEqual(backups.length, 1);
+      assert.strictEqual(fs.readFileSync(path.join(staging, backups[0]), 'utf8'), before[binary]);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+console.log('Test 8: Offline ordinary postinstall and rollback');
+const postinstallFixtures = [
+  { fresh: true, replaced: true },
+  { replaced: true },
+  { concurrent: true, replaced: true },
+  { current: true, noDaemon: true, replaced: true },
+  { current: true, noAssets: true, pin: true, replaced: true },
+  { current: true, fast: true },
+  { current: true, noAssets: true, legacy: true },
+  { current: true, noDaemon: true, offline: true },
+  { transportFailure: true, fail: true },
+  { interrupted: true, fail: true },
+  { badChecksum: true, fail: true },
+  { missingRuntime: true, fail: true },
+  { missingDaemon: true, fail: true },
+  { wrongVersion: true, fail: true },
+  { publishFailure: true, fail: true },
+  { publishFailure: true, rollbackFailure: true, fail: true },
+  { legacy: true, replaced: true },
+  { legacy: true, publishFailure: true, fail: true },
+  { fresh: true, offline: true, freshCargo: true, replaced: true },
+  { fresh: true, offline: true, freshCargo: true, wrongCargoVersion: true, fail: true },
+  { fresh: true, offline: true, freshCargo: true, noCargoDaemon: true, fail: true },
+  { fresh: true, pin: true, otherPin: '1.9.0', offline: true, fail: true },
+  ...(process.platform !== 'win32' ? [{ danglingRuntime: true, fail: true }] : []),
+  { fresh: true, platform: 'win32', pin: true, replaced: true },
+  { platform: 'win32', publishFailure: true, fail: true },
+  { platform: 'darwin', arch: 'arm64', replaced: true },
+  { arch: 'unsupported', unsupported: true, fail: true },
+];
+for (const fixture of postinstallFixtures) runPostinstallFixture(fixture);
+console.log(`  ✓ ${postinstallFixtures.length} offline fixture scenarios passed\n`);
+console.log('✅ All tests passed!');
