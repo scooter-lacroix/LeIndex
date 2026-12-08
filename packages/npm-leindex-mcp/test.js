@@ -483,7 +483,7 @@ function fixturePostinstallIo() {
         body = JSON.stringify({
           tag_name: `v${version}`,
           assets: [
-            { name: asset, browser_download_url: 'https://fixture.invalid/asset' },
+            ...(!options.missingAsset ? [{ name: asset, browser_download_url: 'https://fixture.invalid/asset' }] : []),
             { name: 'SHA256SUMS', browser_download_url: 'https://fixture.invalid/checksums' },
           ],
         });
@@ -532,13 +532,14 @@ function fixturePostinstallIo() {
       return Buffer.alloc(0);
     }
     if (command === 'cargo') {
+      // Log before the fixture authorization assertion to detect unexpected attempts.
+      trace('/cargo');
       const cargoRoot = args[5];
       assert.deepStrictEqual(args, ['install', 'leindex', '--version', `=${packageVersion}`, '--root', cargoRoot, '--features', 'onnx']);
       assert(options.freshCargo, 'unexpected Cargo fallback');
       assert.strictEqual(path.basename(cargoRoot), 'cargo-root');
       assert.strictEqual(path.dirname(path.dirname(cargoRoot)), root);
       assert.notStrictEqual(cargoRoot, process.env.CARGO_HOME);
-      trace('/cargo');
       const cargoBin = path.join(cargoRoot, 'bin');
       fs.mkdirSync(cargoBin, { recursive: true });
       fs.writeFileSync(path.join(cargoBin, binary), `leindex ${options.wrongCargoVersion ? '0.0.1' : version}\n`);
@@ -689,6 +690,13 @@ const postinstallFixtures = [
   { current: true, releaseVersion: '2.3.0', explicitLatest: true, replaced: true },
   { current: true, explicitLatest: true },
   { current: true, explicitLatest: true, offline: true, fail: true },
+  // Explicit latest must not substitute the wrapper version on fresh installs.
+  { fresh: true, explicitLatest: true, offline: true, fail: true },
+  { fresh: true, explicitLatest: true, releaseVersion: '2.3.0', transportFailure: true, fail: true },
+  { fresh: true, explicitLatest: true, releaseVersion: '2.3.0', missingAsset: true, fail: true },
+  // An exact match is the only latest case where staged Cargo fallback is safe.
+  { fresh: true, explicitLatest: true, transportFailure: true, freshCargo: true, replaced: true },
+  { fresh: true, explicitLatest: true, missingAsset: true, freshCargo: true, replaced: true },
   { current: true, pin: true, otherPin: '2.1.0', mismatchedTag: true, fail: true },
   { current: true, noAssets: true, legacy: true },
   { current: true, noDaemon: true, offline: true },

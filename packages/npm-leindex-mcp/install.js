@@ -458,6 +458,7 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
   if (!legacyAsset) {
     const error = new Error(`Release asset not found: ${bundleAssetName} (tried legacy ${legacyAssetName} too)`);
     error.code = 'RELEASE_ASSET';
+    error.releaseVersion = version;
     throw error;
   }
 
@@ -793,6 +794,7 @@ async function installLocked() {
   const { platform, arch } = getPlatform();
   console.log(`   Platform: ${platform} (${arch})`);
   const selector = getRequestedRelease();
+  const explicitlySelected = Boolean(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL);
   console.log(`   Binary selector: ${selector}\n`);
   
   // Ensure bin directory exists
@@ -816,7 +818,6 @@ async function installLocked() {
   if (hadBinary) {
     // Leave the ordinary complete postinstall offline. An explicit latest
     // request, unlike the default fallback, asks to resolve the current tag.
-    const explicitlySelected = Boolean(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL);
     if (explicitlySelected && selector === DEFAULT_RELEASE_SELECTOR) {
       resolved = await resolveReleaseConfig(platform, arch, selector);
     }
@@ -886,7 +887,7 @@ async function installLocked() {
   try {
     // On the repair path this is the resolution the guard already fetched;
     // a fresh resolve happens only when the guard never ran.
-    const release = resolved || (await resolveReleaseConfig(platform, arch, selector));
+    const release = resolved ??= await resolveReleaseConfig(platform, arch, selector);
     console.log(`   Resolved version: ${release.version} (${release.isBundle ? 'bundle' : 'legacy binary'})`);
 
     if (release.isBundle) {
@@ -906,8 +907,15 @@ async function installLocked() {
     // Keep a working package intact on replacement failure. Only a fresh
     // package without its main binary takes the existing Cargo fallback.
     if (hadBinary || error.code === 'INSTALL_ROLLBACK') throw error;
-    if (selector !== DEFAULT_RELEASE_SELECTOR && selector !== pkg.version) {
-      throw new Error(`Could not install requested release ${selector}; Cargo fallback would install package version ${pkg.version}: ${error.message}`);
+    // An explicit latest must identify the exact tag before we can use Cargo.
+    // A missing platform asset still leaves a known release tag; a failed lookup does not.
+    const releaseVersion = resolved?.version
+      ?? (error.code === 'RELEASE_ASSET' ? error.releaseVersion : undefined);
+    const selectedVersion = selector === DEFAULT_RELEASE_SELECTOR ? releaseVersion : selector;
+    if (explicitlySelected && selectedVersion !== pkg.version) {
+      const selection = releaseVersion && selector === DEFAULT_RELEASE_SELECTOR
+        ? `${selector} (resolved to ${releaseVersion})` : selector;
+      throw new Error(`Could not install requested release ${selection}; Cargo fallback would install package version ${pkg.version}: ${error.message}`);
     }
 
     console.error(`\n❌ Download failed: ${error.message}`);
