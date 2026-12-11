@@ -52,7 +52,38 @@ pub(super) fn identity(path: &Path, meta: &std::fs::Metadata) -> FileIdentity {
 #[cfg(unix)]
 fn platform_identity(_path: &Path, meta: &std::fs::Metadata) -> (i64, u64) {
     use std::os::unix::fs::MetadataExt;
-    (meta.ctime_nsec(), meta.ino())
+    (unix_ctime_ns(meta.ctime(), meta.ctime_nsec()), meta.ino())
+}
+
+#[cfg(unix)]
+pub(super) fn unix_ctime_ns(seconds: i64, nanoseconds: i64) -> i64 {
+    // Preserve both components in the index's fixed-width i64 field. For
+    // timestamps outside the signed epoch-nanosecond range, wrapping
+    // preserves local differences instead of clamping times to one value.
+    seconds
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(nanoseconds)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::unix_ctime_ns;
+
+    #[test]
+    fn unix_ctime_distinguishes_seconds_and_nanoseconds() {
+        let before = unix_ctime_ns(1_700_000_000, 7);
+        assert_eq!(before, 1_700_000_000_000_000_007);
+        assert_ne!(before, unix_ctime_ns(1_700_000_001, 7));
+        assert_ne!(before, unix_ctime_ns(1_700_000_000, 8));
+        assert_eq!(unix_ctime_ns(-1, 999_999_999), -1);
+    }
+
+    #[test]
+    fn unix_ctime_does_not_clamp_out_of_range_instants() {
+        let before = unix_ctime_ns(i64::MAX, 7);
+        assert_ne!(before, unix_ctime_ns(i64::MAX - 1, 7));
+        assert_ne!(before, unix_ctime_ns(i64::MAX, 8));
+    }
 }
 
 // v4 Windows identity (#88): creation time does NOT advance on an in-place

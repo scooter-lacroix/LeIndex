@@ -135,6 +135,83 @@ mod tests {
     use std::collections::HashMap;
     use std::process::Command;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_indexed_search_detects_ctime_second_with_same_fraction() {
+        use super::super::file_identity::unix_ctime_ns;
+        use crate::search::textsearch::{
+            CaseMode, Query, RootSpec, SearchOptions,
+            index::{FileInput, write_index},
+            plan, search,
+            trigram::Extractor,
+        };
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Arc;
+
+        // Synthesize the prior, same-length contents and identity. The
+        // on-disk file is written only once; the fixture does not need to
+        // forge kernel ctime, sleep, or land a write on a particular tick.
+        let old_text = b"fn alpha() {}\n";
+        let live_text = b"fn delta() {}\n";
+        assert_eq!(old_text.len(), live_text.len());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("a.rs");
+        fs::write(&path, live_text).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let live = identity(&path, &meta);
+        let previous_ctime = unix_ctime_ns(meta.ctime() - 1, meta.ctime_nsec());
+        assert_eq!(
+            live.ctime_ns,
+            unix_ctime_ns(meta.ctime(), meta.ctime_nsec())
+        );
+        let old_file = FileInput {
+            rel_path: "a.rs".to_owned(),
+            size: live.size,
+            mtime_ns: live.mtime_ns,
+            ctime_ns: previous_ctime,
+            ino: live.ino,
+            flags: 0,
+            trigrams: Extractor::new().distinct(old_text),
+            symbols: Vec::new(),
+        };
+        let out = root.join(".leindex/textindex/index.bin");
+        write_index(&out, std::slice::from_ref(&old_file), false).unwrap();
+        let index = Arc::new(TextIndex::open(&out).unwrap());
+        assert!(identity_changed(&index, "a.rs", &path, &meta));
+
+        let compiled = Query {
+            pattern: "delta".to_owned(),
+            regex: false,
+            case: CaseMode::Sensitive,
+            word: false,
+        }
+        .compile()
+        .unwrap();
+        assert!(plan::candidates(&index, &compiled.expr).is_some_and(|ids| ids.is_empty()));
+        let spec = RootSpec {
+            root: root.to_path_buf(),
+            index: Some(index),
+            filter: FileFilter::default(),
+            bypass_ignore: false,
+        };
+        let found = search(&[spec], &compiled, &SearchOptions::default());
+        assert!(found.complete);
+        assert_eq!(found.stats.dirty, 1);
+        assert_eq!(found.stats.match_lines, 1);
+        assert_eq!(found.roots[0].files[0].rel, "a.rs");
+
+        // A fresh record of the actual contents remains a clean index hit.
+        let new_file = FileInput {
+            ctime_ns: live.ctime_ns,
+            trigrams: Extractor::new().distinct(live_text),
+            ..old_file
+        };
+        write_index(&out, &[new_file], false).unwrap();
+        let index = TextIndex::open(&out).unwrap();
+        assert!(!identity_changed(&index, "a.rs", &path, &meta));
+    }
+
     #[test]
     fn test_git_scope_keeps_fresh_untracked_and_edited_files() {
         let repo = tempfile::tempdir().unwrap();

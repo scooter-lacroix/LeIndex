@@ -303,6 +303,15 @@ fn walk_inventory(
     deadline: Option<Instant>,
     admit: impl Fn(&str) -> bool,
 ) -> (Vec<String>, InventoryTruncation) {
+    walk_inventory_with_filter(root, limit, deadline, |rel, is_dir| is_dir || admit(rel))
+}
+
+fn walk_inventory_with_filter(
+    root: &Path,
+    limit: usize,
+    deadline: Option<Instant>,
+    admit: impl Fn(&str, bool) -> bool,
+) -> (Vec<String>, InventoryTruncation) {
     let work_budget = limit.saturating_mul(WORK_BUDGET_PER_ADMITTED_FILE);
     let mut seen = 0usize;
     let mut out = Vec::new();
@@ -382,7 +391,7 @@ fn walk_inventory(
                 format!("{prefix}/{name}")
             };
             if kind.is_dir() {
-                if !NEVER_WALK.contains(&name) {
+                if !NEVER_WALK.contains(&name) && admit(&rel, true) {
                     stack.push((entry.path(), rel));
                 }
                 continue;
@@ -404,7 +413,7 @@ fn walk_inventory(
                 return finish(out, truncation);
             }
             seen += 1;
-            if admit(&rel) {
+            if admit(&rel, false) {
                 // The result budget is full and THIS file would have been
                 // returned, so files remain unlisted — decided on an admitted
                 // file, never on `out.len() >= limit` alone. Checked before
@@ -488,6 +497,17 @@ pub fn list_files_matching(
     deadline: Option<Instant>,
     admit: impl Fn(&str) -> bool,
 ) -> (Vec<String>, InventoryTruncation) {
+    list_files_with_directory_filter(dir, limit, deadline, |rel, is_dir| is_dir || admit(rel))
+}
+
+/// Like `list_files_matching`, also allowing the filesystem walker to prune
+/// a deliberately excluded directory without traversing its contents.
+pub(crate) fn list_files_with_directory_filter(
+    dir: &Path,
+    limit: usize,
+    deadline: Option<Instant>,
+    admit: impl Fn(&str, bool) -> bool,
+) -> (Vec<String>, InventoryTruncation) {
     // `git ls-files` already honors the project's ignore rules, so its listing
     // only needs the predicate; the walk applies it per file as it goes.
     //
@@ -510,9 +530,10 @@ pub fn list_files_matching(
     // killed when it overruns, post-processing stops when it expires, and an
     // `Absent` result sends the walk through with the same already-expired
     // deadline so the truncation is reported instead of the overrun hidden.
-    let (mut files, mut truncation) = match git_inventory(dir, deadline, &admit) {
+    let (mut files, mut truncation) = match git_inventory(dir, deadline, &|path| admit(path, false))
+    {
         GitInventory::Present(files, trunc) => (files, trunc),
-        GitInventory::Absent => walk_inventory(dir, limit, deadline, admit),
+        GitInventory::Absent => walk_inventory_with_filter(dir, limit, deadline, admit),
     };
     if files.len() > limit {
         truncation.limit = true;
@@ -524,6 +545,25 @@ pub fn list_files_matching(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_directory_filter_prunes_before_examining_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("exclude/nested")).unwrap();
+        std::fs::write(root.join("exclude/nested/source.rs"), "fn hidden() {}").unwrap();
+        std::fs::write(root.join("keep.rs"), "fn visible() {}").unwrap();
+
+        let (files, truncation) = walk_inventory_with_filter(root, 1, None, |rel, is_dir| {
+            assert!(
+                !rel.starts_with("exclude/"),
+                "excluded directory was traversed"
+            );
+            !(is_dir && rel == "exclude")
+        });
+        assert_eq!(files, ["keep.rs"]);
+        assert!(!truncation.deadline && !truncation.limit && !truncation.skip);
+    }
 
     /// A command that exits immediately, so `run_captured` has something cheap
     /// to drive that is not git.

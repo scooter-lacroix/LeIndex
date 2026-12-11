@@ -12,7 +12,10 @@
 //!   `offset`/`limit` paging is stable.
 
 use super::glob::FileFilter;
-use super::index::{FLAG_ALWAYS_SCAN, FLAG_BINARY, FileInput, SymbolSpan, TextIndex, write_index};
+use super::index::{
+    FLAG_ALWAYS_SCAN, FLAG_BINARY, FileInput, ProjectIndexOutput, SymbolSpan, TextIndex,
+    write_index,
+};
 use super::plan::{self, Expr};
 use super::trigram::Extractor;
 use rayon::prelude::*;
@@ -20,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Files larger than this are not trigram-indexed (they are always scanned).
 pub const MAX_INDEXED_FILE_BYTES: u64 = 1 << 20;
@@ -65,6 +68,7 @@ use file_identity::identity;
 // re-exported here so `engine::list_files` stays the public path.
 #[path = "engine_inventory.rs"]
 mod inventory;
+pub(crate) use inventory::list_files_with_directory_filter;
 pub use inventory::{
     InventoryTruncation, list_files, list_files_matching, list_files_raw, list_files_reporting,
 };
@@ -113,10 +117,43 @@ fn looks_binary(data: &[u8]) -> bool {
 pub fn build_index(
     root: &Path,
     out: &Path,
+    symbols: HashMap<String, Vec<SymbolSpan>>,
+) -> io::Result<BuildStats> {
+    build_index_into(root, IndexTarget::Arbitrary(out), symbols)
+}
+
+pub(crate) fn build_index_reserved(
+    root: &Path,
+    output: ProjectIndexOutput,
+    symbols: HashMap<String, Vec<SymbolSpan>>,
+) -> io::Result<BuildStats> {
+    build_index_into(root, IndexTarget::Project(output), symbols)
+}
+
+enum IndexTarget<'a> {
+    Arbitrary(&'a Path),
+    Project(ProjectIndexOutput),
+}
+
+fn build_index_into(
+    root: &Path,
+    target: IndexTarget<'_>,
     mut symbols: HashMap<String, Vec<SymbolSpan>>,
 ) -> io::Result<BuildStats> {
     let started = Instant::now();
-    let rels = list_files(root, MAX_INDEX_FILES, None);
+    let (rels, reservation) = match &target {
+        IndexTarget::Arbitrary(_) => (list_files(root, MAX_INDEX_FILES, None), Duration::ZERO),
+        IndexTarget::Project(output) => (
+            list_files_with_directory_filter(
+                root,
+                MAX_INDEX_FILES,
+                None,
+                output.input_filter(root),
+            )
+            .0,
+            output.reservation_elapsed(),
+        ),
+    };
     let has_symbols = !symbols.is_empty();
     // This is a build input, not a read cache. Hand each per-file symbol
     // vector to its worker rather than retaining the map and cloning the
@@ -165,8 +202,13 @@ pub fn build_index(
             .collect()
     });
     let files: Vec<FileInput> = inputs.into_iter().flatten().collect();
-    write_index(out, &files, has_symbols)?;
-    let index = TextIndex::open(out)?;
+    let index = match target {
+        IndexTarget::Arbitrary(path) => {
+            write_index(path, &files, has_symbols)?;
+            TextIndex::open(path)?
+        }
+        IndexTarget::Project(output) => output.publish_index(&files, has_symbols)?,
+    };
     Ok(BuildStats {
         files: files.len(),
         indexed: files.iter().filter(|f| f.flags == 0).count(),
@@ -177,8 +219,14 @@ pub fn build_index(
             .count(),
         trigrams: index.trigram_count() as usize,
         bytes: index.bytes(),
-        millis: started.elapsed().as_millis(),
+        millis: build_elapsed_millis(reservation, started.elapsed()),
     })
+}
+
+fn build_elapsed_millis(reservation: Duration, actual_build: Duration) -> u128 {
+    // The reservation is timed at the output open. Time between the two
+    // phases (CLI admission, graph projection, scheduling) is not build time.
+    (reservation + actual_build).as_millis()
 }
 
 // ── Freshness ────────────────────────────────────────────────────────────────
@@ -837,6 +885,65 @@ mod tests {
             .iter()
             .flat_map(|r| r.files.iter().map(|f| f.rel.clone()))
             .collect()
+    }
+
+    #[test]
+    fn test_build_elapsed_includes_preparation_before_rounding() {
+        assert_eq!(
+            build_elapsed_millis(Duration::from_micros(325), Duration::from_micros(775)),
+            1
+        );
+        assert_eq!(
+            build_elapsed_millis(Duration::from_millis(26), Duration::from_millis(123)),
+            149
+        );
+    }
+
+    #[test]
+    fn test_index_build_does_not_admit_same_directory_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "fn alpha() {}").unwrap();
+        let storage = root.join("custom-storage");
+        let output = super::super::index::TextIndexFormat::NATIVE.path(&storage);
+        let stage_dir = output.parent().unwrap();
+        let concurrent = ProjectIndexOutput::reserve(&storage).unwrap();
+        let staging_name = std::fs::read_dir(stage_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .into_string()
+            .unwrap();
+        let legitimate_sibling = "custom-storage/textindex/LX-not-a-reservation.LTX";
+        std::fs::write(root.join(legitimate_sibling), "fn user_file() {}").unwrap();
+        let legitimate_elsewhere = format!("nearby/{staging_name}/source.rs");
+        std::fs::create_dir_all(root.join("nearby").join(&staging_name)).unwrap();
+        std::fs::write(root.join(&legitimate_elsewhere), "fn nearby_user_file() {}").unwrap();
+
+        let check = ProjectIndexOutput::reserve(&storage).unwrap();
+        let (admitted, _) =
+            list_files_with_directory_filter(root, 3, None, check.input_filter(root));
+        assert_eq!(
+            admitted,
+            ["a.rs", legitimate_sibling, &legitimate_elsewhere]
+        );
+        drop(check);
+
+        let stats = build_index_reserved(
+            root,
+            ProjectIndexOutput::reserve(&storage).unwrap(),
+            HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(stats.files, 3);
+        let index = TextIndex::open(&output).unwrap();
+        assert!(index.id_of("a.rs").is_some());
+        assert!(index.id_of(legitimate_sibling).is_some());
+        assert!(index.id_of(&legitimate_elsewhere).is_some());
+        drop(concurrent);
+        assert_eq!(std::fs::read_dir(stage_dir).unwrap().count(), 2);
     }
 
     #[test]
