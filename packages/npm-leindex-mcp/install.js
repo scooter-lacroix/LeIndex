@@ -25,6 +25,7 @@ const LIB_DIR = path.join(__dirname, 'lib');
 const GITHUB_API_BASE = 'https://api.github.com/repos/scooter-lacroix/LeIndex';
 const DEFAULT_RELEASE_SELECTOR = 'latest';
 const MAX_REDIRECTS = 5;
+const RELEASE_LOOKUP_TIMEOUT_MS = 30_000;
 
 /**
  * The unversioned ONNX Runtime shared library name on the current platform.
@@ -278,12 +279,19 @@ function getBinaryName() {
 
 function requestResponse(url, options = {}, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    https.get(url, options, (response) => {
+    const request = https.get(url, options, (response) => {
+      if (options.signal?.aborted) {
+        response.destroy();
+        return;
+      }
       const statusCode = response.statusCode || 0;
       const isRedirect = [301, 302, 303, 307, 308].includes(statusCode);
 
       if (isRedirect && response.headers.location) {
-        response.resume();
+        // Metadata does not need the redirect body. Closing it also disposes
+        // an unfinished previous hop even if the next request finishes first.
+        if (options.signal) response.destroy();
+        else response.resume();
 
         if (redirectCount >= MAX_REDIRECTS) {
           const error = new Error(`Too many redirects while fetching ${url}`);
@@ -297,7 +305,9 @@ function requestResponse(url, options = {}, redirectCount = 0) {
       }
 
       resolve(response);
-    }).on('error', reject);
+    });
+    request.on('error', reject);
+    if (options.signal) request.once('close', () => request.off('error', reject));
   });
 }
 
@@ -347,57 +357,107 @@ function isGitHubSecondaryRateLimit(body) {
   }
 }
 
+function githubApiFailure(response, body = '') {
+  const status = response.statusCode;
+  const error = new Error(`GitHub API request failed: HTTP ${status}`);
+  error.code = 'GITHUB_API';
+  error.statusCode = status;
+  const exhausted = response.headers['x-ratelimit-remaining'] === '0';
+  const retryAfter = /^\d+$/.test(response.headers['retry-after'] ?? '');
+  error.releaseLookupUnavailable = status === 429 || (status >= 500 && status < 600)
+    || (status === 403 && (exhausted || retryAfter || isGitHubSecondaryRateLimit(body)));
+  return error;
+}
+
+function readReleaseResponse(response) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    const cleanup = () => {
+      response.off('data', onData);
+      response.off('end', onEnd);
+      response.off('error', onError);
+      response.off('close', onClose);
+    };
+    const onData = (chunk) => { body += chunk.toString(); };
+    const onEnd = () => { cleanup(); resolve(body); };
+    const onError = (error) => { cleanup(); reject(error); };
+    const onClose = () => {
+      const error = new Error('GitHub release metadata response closed before it finished');
+      error.code = 'ERR_STREAM_PREMATURE_CLOSE';
+      onError(error);
+    };
+    response.once('end', onEnd);
+    response.once('error', onError);
+    response.once('close', onClose);
+    response.on('data', onData);
+  });
+}
+
 async function fetchJson(url) {
+  const controller = new AbortController();
   const options = {
+    signal: controller.signal,
     headers: {
       'User-Agent': '@leindex/mcp installer',
       'Accept': 'application/vnd.github+json'
     }
   };
   let response;
-  try {
-    response = await requestResponse(url, options);
-  } catch (error) {
-    if (isReleaseTransportUnavailable(error.code)) error.releaseLookupUnavailable = true;
-    throw error;
-  }
-  let body = '';
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      // A known non-OK status is still authoritative, even if its body stalled.
+      const error = response?.statusCode && response.statusCode !== 200
+        ? githubApiFailure(response)
+        : Object.assign(new Error('GitHub release metadata lookup timed out'), {
+          code: 'ETIMEDOUT',
+          releaseLookupUnavailable: true,
+        });
+      reject(error);
+      controller.abort();
+      response?.destroy();
+    }, RELEASE_LOOKUP_TIMEOUT_MS);
+  });
 
-  return new Promise((resolve, reject) => {
-    response.on('data', (chunk) => {
-      body += chunk.toString();
-    });
+  async function lookup() {
+    try {
+      response = await requestResponse(url, options);
+    } catch (error) {
+      if (isReleaseTransportUnavailable(error.code)) error.releaseLookupUnavailable = true;
+      throw error;
+    }
+    if (controller.signal.aborted) {
+      response.destroy();
+      return;
+    }
 
-    response.on('end', () => {
-      if (response.statusCode !== 200) {
-        const status = response.statusCode;
-        const error = new Error(`GitHub API request failed: HTTP ${status}`);
-        error.code = 'GITHUB_API';
-        error.statusCode = status;
-        const exhausted = response.headers['x-ratelimit-remaining'] === '0';
-        const retryAfter = /^\d+$/.test(response.headers['retry-after'] ?? '');
-        error.releaseLookupUnavailable = status === 429 || (status >= 500 && status < 600)
-          || (status === 403 && (exhausted || retryAfter || isGitHubSecondaryRateLimit(body)));
-        reject(error);
-        return;
-      }
-
-      try {
-        resolve(JSON.parse(body));
-      } catch (error) {
-        error.code = 'GITHUB_API';
-        reject(error);
-      }
-    });
-
-    response.on('error', (error) => {
+    let body;
+    try {
+      body = await readReleaseResponse(response);
+    } catch (error) {
+      // Headers remain authoritative; an incomplete body cannot add a diagnostic.
+      if (response.statusCode && response.statusCode !== 200) throw githubApiFailure(response);
       if (response.statusCode === 200 && isReleaseTransportUnavailable(error.code)) {
         error.releaseLookupUnavailable = true;
       }
       error.code = 'GITHUB_API';
-      reject(error);
-    });
-  });
+      throw error;
+    }
+    if (controller.signal.aborted) return;
+    if (response.statusCode !== 200) throw githubApiFailure(response, body);
+    try {
+      return JSON.parse(body);
+    } catch (error) {
+      error.code = 'GITHUB_API';
+      throw error;
+    }
+  }
+
+  try {
+    return await Promise.race([lookup(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function downloadText(url) {

@@ -446,6 +446,97 @@ function fixturePostinstallIo() {
   const requestLog = path.join(root, 'requests');
   const trace = (event) => fs.appendFileSync(requestLog, event + '\n');
 
+  let deadline;
+  const deadlineMode = options.metadataDeadline;
+  if (deadlineMode) {
+    const realSetTimeout = global.setTimeout;
+    const realClearTimeout = global.clearTimeout;
+    global.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 30_000) return realSetTimeout(callback, delay, ...args);
+      assert(!deadline, 'metadata must use one deadline, not one per redirect');
+      deadline = { callback };
+      trace('deadline:armed');
+      return deadline;
+    };
+    global.clearTimeout = (timer) => {
+      if (!deadline || timer !== deadline) return realClearTimeout(timer);
+      delete deadline.callback;
+      trace('deadline:cleared');
+    };
+  }
+
+  function controlledMetadata(request, route, requestOptions, receive, body) {
+    const { signal } = requestOptions;
+    assert(signal && !signal.aborted);
+    const abort = () => {
+      trace('deadline:request-aborted');
+      request.emit('error', Object.assign(new Error('fixture request aborted'), { code: 'ABORT_ERR' }));
+      request.emit('close');
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    request.once('close', () => {
+      signal.removeEventListener('abort', abort);
+      setImmediate(() => assert.strictEqual(request.listenerCount('error'), 0));
+    });
+
+    const expire = () => {
+      assert(deadline?.callback, 'controlled lookup must still own its original deadline');
+      assert(fs.existsSync(path.join(root, '.leindex-postinstall.lock')));
+      deadline.callback();
+    };
+    if (deadlineMode === 'request-error') {
+      request.emit('error', Object.assign(new Error('fixture connection unavailable'), { code: 'ENETUNREACH' }));
+      request.emit('close');
+      return;
+    }
+    const redirects = { redirect: 1, 'redirect-success': 2, 'redirect-unauthorized': 2, 'redirect-limit': 6 };
+    const hop = Number(route.searchParams.get('hop') || 0);
+    if (hop < (redirects[deadlineMode] || 0)) {
+      const response = new Readable({ read() {} });
+      const next = new URL(route);
+      next.searchParams.set('hop', String(hop + 1));
+      response.statusCode = 302;
+      response.headers = { location: next.href };
+      response.push('incomplete redirect body');
+      response.once('close', () => {
+        trace('deadline:redirect-closed');
+        request.emit('close');
+      });
+      receive(response);
+      assert(response.destroyed, 'metadata must dispose of each redirect, even if its body never ends');
+      return;
+    }
+
+    const unauthorized = ['unauthorized', 'redirect-unauthorized'].includes(deadlineMode);
+    const finished = ['completes', 'redirect-success', 'redirect-unauthorized'].includes(deadlineMode);
+    const response = finished ? Readable.from([unauthorized ? '{"message":"Resource not accessible"}' : body])
+      : new Readable({ read() {} });
+    response.statusCode = options.lookupStatus || (unauthorized ? 403 : 200);
+    response.headers = {};
+    const noHeaders = deadlineMode === 'headers' || deadlineMode === 'redirect';
+    response.once('close', () => setImmediate(() => {
+      for (const name of ['data', 'end', 'close', 'error']) {
+        assert.strictEqual(response.listenerCount(name), 0, `metadata retained a ${name} listener`);
+      }
+      if (!finished) assert(response.destroyed, 'timed out response must actually be destroyed');
+      trace('deadline:response-closed');
+    }));
+    const truncated = deadlineMode === 'truncated-error';
+    if (finished) response.once('end', () => request.emit('close'));
+    if (truncated) response.once('close', () => request.emit('close'));
+    if (noHeaders) {
+      expire();
+      // Even a response handed to an expired callback must be disposed, not parsed.
+      setImmediate(() => receive(response));
+    } else {
+      receive(response);
+      if (!finished) {
+        response.push(Buffer.from(options.lookupBody || '{"tag_name":'));
+        setImmediate(truncated ? () => response.destroy() : expire);
+      }
+    }
+  }
+
   function assertConcurrentRejected() {
     const lock = path.join(root, '.leindex-postinstall.lock');
     const snapshot = () => ({
@@ -506,6 +597,10 @@ function fixturePostinstallIo() {
             }] : []),
           ],
         }));
+        if (deadlineMode) {
+          controlledMetadata(request, route, argument, receive, body);
+          return;
+        }
       } else if (route.hostname === 'github.com' && route.pathname === assetPath) {
         statusCode = options.transportFailure ? 503 : 200;
         body = payload;
@@ -676,19 +771,44 @@ function runPostinstallFixture(options) {
         const stat = fs.lstatSync(path.join(root, file), { bigint: true });
         return [file, stat.ino, stat.mode, stat.mtimeNs, stat.ctimeNs];
       });
-    const retainedIdentity = options.reuseLatestBundle || options.retainUnavailableLatest ? liveIdentity() : null;
+    const retainedIdentity = options.reuseLatestBundle || options.retainUnavailableLatest || options.metadataDeadline
+      ? liveIdentity() : null;
     const child = spawnSync(process.execPath, ['-r', preload, entry], {
       env, encoding: 'utf8', timeout: 8000,
     });
     assert.ifError(child.error);
     assert.strictEqual(child.status, options.fail ? 1 : 0, child.stdout + child.stderr);
     const logPath = path.join(root, 'requests');
-    const events = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
+    const trace = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
+    const events = trace.filter((event) => !event.startsWith('deadline:'));
     const releaseRequests = events.filter((event) => event.includes('/releases/'));
-    assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : 1, child.stdout + child.stderr);
-    if (retainedIdentity) {
-      assert.deepStrictEqual(liveIdentity(), retainedIdentity);
-      assert.deepStrictEqual(events, ['/version:live', '/repos/scooter-lacroix/LeIndex/releases/latest']);
+    const lookupCount = { redirect: 2, 'redirect-success': 3, 'redirect-unauthorized': 3, 'redirect-limit': 6 };
+    const lookups = lookupCount[options.metadataDeadline] || 1;
+    assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : lookups, child.stdout + child.stderr);
+    if (retainedIdentity) assert.deepStrictEqual(liveIdentity(), retainedIdentity);
+    if (options.metadataDeadline) {
+      const deadlineEvents = trace.filter((event) => event.startsWith('deadline:'));
+      assert.strictEqual(deadlineEvents.filter((event) => event === 'deadline:armed').length, 1);
+      assert.strictEqual(deadlineEvents.filter((event) => event === 'deadline:cleared').length, 1);
+      const expired = ['headers', 'body', 'redirect', 'unauthorized'].includes(options.metadataDeadline);
+      assert.strictEqual(deadlineEvents.filter((event) => event === 'deadline:request-aborted').length, expired ? 1 : 0);
+      const noFinalResponse = ['request-error', 'redirect-limit'].includes(options.metadataDeadline);
+      assert.strictEqual(deadlineEvents.filter((event) => event === 'deadline:response-closed').length,
+        noFinalResponse ? 0 : 1);
+      assert.strictEqual(deadlineEvents.filter((event) => event === 'deadline:redirect-closed').length,
+        options.metadataDeadline === 'redirect-limit' ? lookups : lookups - 1);
+      if (expired && options.metadataDeadline !== 'unauthorized') assert.match(child.stderr, /metadata lookup timed out/);
+      if (['unauthorized', 'redirect-unauthorized'].includes(options.metadataDeadline)) assert.match(child.stderr, /HTTP 403/);
+      if (options.metadataDeadline === 'redirect-limit') assert.match(child.stderr, /Too many redirects/);
+      if (options.metadataDeadline === 'truncated-error') {
+        const expected = options.lookupStatus === 404 ? /No GitHub release is published yet/ : new RegExp(`HTTP ${options.lookupStatus}`);
+        assert.match(child.stderr, expected);
+      }
+      if (options.fail) assert.doesNotMatch(child.stdout, /no update applied/);
+      assert(events.every((event) => event === '/version:live' || event.includes('/releases/latest')));
+    }
+    if (options.reuseLatestBundle || options.retainUnavailableLatest) {
+      assert.deepStrictEqual(events, ['/version:live', ...Array(lookups).fill('/repos/scooter-lacroix/LeIndex/releases/latest')]);
       if (options.retainUnavailableLatest) {
         assert.match(child.stderr, /Could not verify the latest GitHub release/);
         assert(child.stdout.includes(`Keeping complete LeIndex ${options.existingVersion}; no update applied.`));
@@ -760,6 +880,20 @@ function runPostinstallFixture(options) {
     const retained = Boolean(options.rollbackFailure || options.rollbackLib || options.rollbackWithoutBackup);
     assert.strictEqual(entries.includes('.leindex-postinstall.lock'), retained);
     assert.strictEqual(leftovers.length, retained ? 1 : 0);
+    if (options.metadataDeadline === 'body') {
+      // A new process must be able to take that exact lock and verify the retained bundle.
+      const next = spawnSync(process.execPath, ['-r', preload, entry], {
+        env: { ...env, LEINDEX_INSTALLER_FIXTURE: JSON.stringify({
+          root: fixturePath, options: {}, version, packageVersion: pkg.version,
+        }) },
+        encoding: 'utf8', timeout: 8000,
+      });
+      assert.ifError(next.error);
+      assert.strictEqual(next.status, 0, next.stdout + next.stderr);
+      assert.match(next.stdout, /LeIndex already installed/);
+      assert.deepStrictEqual(liveIdentity(), retainedIdentity);
+      assert(!fs.existsSync(path.join(root, '.leindex-postinstall.lock')));
+    }
     if (retained) {
       const realRoot = fs.realpathSync(root);
       const staging = path.join(realRoot, leftovers[0]);
@@ -835,6 +969,20 @@ const postinstallFixtures = [
   { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitBody.slice(0, -1), fail: true },
   { existingVersion: '2.2.0', lookupStatus: 403,
     lookupBody: JSON.stringify({ message: 'Resource not accessible. Contact support if you suspect a secondary rate limit.' }), fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'headers', retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'body', retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'redirect', retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'request-error', retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'completes', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'redirect-success', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'redirect-unauthorized', fail: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'redirect-limit', fail: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'truncated-error', lookupStatus: 429, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'truncated-error', lookupStatus: 503, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'truncated-error', lookupStatus: 403, lookupBody: secondaryLimitBody, fail: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'truncated-error', lookupStatus: 404, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'body', explicitLatest: true, fail: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'unauthorized', fail: true },
   { existingVersion: '2.2.0', lookupStatus: 503, retainUnavailableLatest: true },
   { existingVersion: '2.2.0', lookupStatus: 403, fail: true },
   { existingVersion: '2.2.0', lookupStatus: 404, fail: true },
