@@ -9,7 +9,7 @@ use super::protocol::JsonRpcError;
 use super::request_meta::{WorkBudget, record_git_ms, record_pdg_ms};
 use crate::cli::git::{self, GitStatus};
 use crate::cli::live_project::LiveProject;
-use crate::cli::registry::ProjectRegistry;
+use crate::cli::registry::{Hydration, ProjectRegistry};
 use crate::graph::pdg::{NodeId, ProgramDependenceGraph, TraversalConfig};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -106,14 +106,24 @@ impl GitStatusHandler {
         // reports a clean tree as stale off an old snapshot.
         let base = base_result(&status, &root, scope.as_deref());
         let mut result = wrap_live_with_meta_status(base, &root, Some(&status), live_dirty);
+
+        // Same categories as changed_paths: untracked files cannot have
+        // indexed symbols, and a clean tree has nothing to enrich. Avoid even
+        // opening the project index in either case.
+        if !has_enrichable_changes(&status) {
+            return Ok(result);
+        }
+
+        // Deferred graph-only hydration preserves symbol enrichment on dirty
+        // trees, including a cold registry, without penalizing live status.
+        if let Some(path) = root.to_str().or_else(|| raw_project.to_str()) {
+            registry.ensure_hydrated(Some(path), Hydration::Graph).await;
+        }
         let started = Instant::now();
 
-        // This lookup is deliberately after the complete live Git response is built.
-        // It neither creates nor loads an index generation — but the resident
-        // handle can lack its graph (one-shot process, or an auto-index
-        // swapped in a fresh LeIndex whose PDG was dropped at completion),
-        // which rendered enrichment permanently "unavailable" in the CLI
-        // audit. Load it on demand; unindexed projects degrade as before.
+        // The resident handle can still lack its graph if a concurrent
+        // publication invalidated the off-lock hydration before adoption.
+        // Fall back to the current graph if available.
         let Some(handle) = registry.try_get_loaded(&root).await else {
             return Ok(result);
         };
@@ -428,6 +438,10 @@ fn symbol_hunk_ranges(root: &Path, absolute: &Path, relative: &str) -> Option<Ve
             .map(|(start, end)| lines_to_bytes(&starts, content.len(), *start, *end))
             .collect(),
     )
+}
+
+fn has_enrichable_changes(status: &GitStatus) -> bool {
+    !(status.modified.is_empty() && status.staged.is_empty() && status.conflicted.is_empty())
 }
 
 fn changed_paths(status: &GitStatus) -> Vec<(PathBuf, &'static str)> {

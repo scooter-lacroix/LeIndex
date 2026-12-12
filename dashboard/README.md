@@ -1,4 +1,4 @@
-# LeIndex Dashboard (v2.2.0)
+# LeIndex Dashboard (v2.2.1)
 
 LeIndex dashboard is a Bun + React UI for operational visibility over indexed codebases.
 

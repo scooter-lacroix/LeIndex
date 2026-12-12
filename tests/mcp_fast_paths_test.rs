@@ -326,6 +326,71 @@ async fn test_git_status_does_not_hydrate_when_no_generation_is_resident() {
     assert_eq!(counters, (0, 0, 0));
 }
 
+#[tokio::test]
+async fn test_git_status_loads_graph_only_when_there_are_tracked_changes() {
+    let _lock = counter_test_lock();
+    let fixture = GitFixture::new();
+    let project_path = fixture.project_path();
+    let root = fixture
+        .temp
+        .path()
+        .canonicalize()
+        .expect("canonical fixture");
+    fs::write(root.join(".git/info/exclude"), ".leindex/\n").expect("ignore index artifacts");
+    ProjectRegistry::new(2)
+        .index_project(Some(&project_path), true)
+        .await
+        .expect("publish index");
+
+    let registry = Arc::new(ProjectRegistry::new(2));
+    let handlers = all_tool_handlers();
+    for (tool, untracked) in [("leindex.git-status", 0), ("leindex_git", 1)] {
+        if untracked > 0 {
+            fs::write(root.join("untracked.txt"), "not indexed\n").expect("add untracked file");
+        }
+        reset_path_counters();
+        let request = tool_request(tool, json!({ "project_path": project_path, "tier": "l2" }));
+        let response = handle_tool_call(&registry, &handlers, &request)
+            .await
+            .unwrap();
+        assert_eq!(response["isError"], false, "{response}");
+        let status: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap())
+            .expect("git status JSON");
+        assert_eq!(status["summary"]["untracked"], untracked);
+        assert_eq!(status["changed_symbols"], json!([]));
+        assert_eq!(PROJECT_HYDRATIONS.load(Ordering::Relaxed), 0);
+        assert_eq!(PDG_LOADS.load(Ordering::Relaxed), 0);
+        assert!(registry.try_get_loaded(&root).await.is_none());
+    }
+
+    fs::write(
+        fixture.source_path(),
+        "pub fn fast_path_marker() -> &'static str { \"UPDATED\" }\n",
+    )
+    .expect("edit tracked source");
+    let request = tool_request(
+        "leindex_git",
+        json!({ "project_path": project_path, "action": "status", "tier": "l2" }),
+    );
+    let response = handle_tool_call(&registry, &handlers, &request)
+        .await
+        .unwrap();
+    assert_eq!(response["isError"], false, "{response}");
+    let status: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap())
+        .expect("git status JSON");
+    assert_eq!(status["summary"]["modified"], 1);
+    let symbols = status["changed_symbols"][0]["symbols"]
+        .as_array()
+        .expect("changed source symbols");
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol["name"] == "fast_path_marker"),
+        "{status}"
+    );
+    assert_eq!(NEURAL_REQUESTS.load(Ordering::Relaxed), 0);
+}
+
 fn catalog_fixture() -> (TempDir, std::path::PathBuf) {
     let temp = TempDir::new().expect("create catalog fixture");
     let project = temp.path().join("project");

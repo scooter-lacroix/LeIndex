@@ -1,6 +1,6 @@
 {
   "name": "@leindex/mcp",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "LeIndex MCP Server - Semantic code search for AI tools (auto-installing binary wrapper)",
   "private": false,
   "main": "index.js",
@@ -53,9 +53,5 @@
     "README.md",
     "LICENSE"
   ],
-  "dependencies": {
-    "https-proxy-agent": "^9.1.0",
-    "progress": "^2.0.3"
-  },
   "devDependencies": {}
 }

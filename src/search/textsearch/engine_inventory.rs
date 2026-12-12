@@ -137,13 +137,13 @@ fn sorted_unique(mut files: Vec<String>) -> Vec<String> {
     files
 }
 
-fn git_inventory(
+pub(super) fn git_listing(
     root: &Path,
     deadline: Option<Instant>,
-    admit: &impl Fn(&str) -> bool,
-) -> GitInventory {
+    scope: Option<&str>,
+) -> Option<Vec<u8>> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return GitInventory::Absent;
+        return None;
     }
     let mut command = std::process::Command::new("git");
     command
@@ -155,29 +155,46 @@ fn git_inventory(
             "--exclude-standard",
         ])
         .current_dir(root);
-    let Some(raw) = run_captured(command, deadline) else {
+    // Only pass canonical lexical project-relative scopes. Anything else
+    // remains a filter, never an argument that Git could interpret as magic.
+    if let Some(scope) = scope.filter(|s| {
+        !s.as_bytes().contains(&0)
+            && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+            && !Path::new(s).is_absolute()
+    }) {
+        command
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("--")
+            .arg(scope);
+    }
+    run_captured(command, deadline)
+}
+
+pub(super) fn git_relative_paths(raw: &[u8]) -> impl Iterator<Item = &str> {
+    raw.split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        // Non-UTF-8 paths are outside the string-based search contract.
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .filter(|rel| !rel.split('/').any(|seg| seg == ".leindex" || seg == ".git"))
+}
+
+fn git_inventory(
+    root: &Path,
+    deadline: Option<Instant>,
+    admit: &impl Fn(&str) -> bool,
+) -> GitInventory {
+    let Some(raw) = git_listing(root, deadline, None) else {
         return GitInventory::Absent;
     };
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut files: Vec<String> = Vec::new();
     let mut truncation = InventoryTruncation::default();
-    for (index, entry) in raw
-        .split(|b| *b == 0)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-    {
+    for (index, rel) in git_relative_paths(&raw).enumerate() {
         if index % DEADLINE_CHECK_STRIDE == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             truncation.deadline = true;
             return GitInventory::Present(sorted_unique(files), truncation);
         }
-        let Ok(rel) = std::str::from_utf8(entry) else {
-            // Silent, like the walk's per-entry skips: bytes git reports can
-            // never become a candidate, so the listing of matchable files is
-            // complete. Marking the listing truncated would pin `has_more`
-            // forever on any tree holding one such name.
-            continue;
-        };
-        if rel.split('/').any(|seg| seg == ".leindex" || seg == ".git") {
+        if !admit(rel) {
             continue;
         }
         // A tracked or untracked symlink can point anywhere — including
@@ -194,9 +211,7 @@ fn git_inventory(
         {
             continue;
         }
-        if admit(rel) {
-            files.push(rel.to_string());
-        }
+        files.push(rel.to_string());
     }
     GitInventory::Present(sorted_unique(files), truncation)
 }
@@ -288,6 +303,15 @@ fn walk_inventory(
     deadline: Option<Instant>,
     admit: impl Fn(&str) -> bool,
 ) -> (Vec<String>, InventoryTruncation) {
+    walk_inventory_with_filter(root, limit, deadline, |rel, is_dir| is_dir || admit(rel))
+}
+
+fn walk_inventory_with_filter(
+    root: &Path,
+    limit: usize,
+    deadline: Option<Instant>,
+    admit: impl Fn(&str, bool) -> bool,
+) -> (Vec<String>, InventoryTruncation) {
     let work_budget = limit.saturating_mul(WORK_BUDGET_PER_ADMITTED_FILE);
     let mut seen = 0usize;
     let mut out = Vec::new();
@@ -367,7 +391,7 @@ fn walk_inventory(
                 format!("{prefix}/{name}")
             };
             if kind.is_dir() {
-                if !NEVER_WALK.contains(&name) {
+                if !NEVER_WALK.contains(&name) && admit(&rel, true) {
                     stack.push((entry.path(), rel));
                 }
                 continue;
@@ -389,7 +413,7 @@ fn walk_inventory(
                 return finish(out, truncation);
             }
             seen += 1;
-            if admit(&rel) {
+            if admit(&rel, false) {
                 // The result budget is full and THIS file would have been
                 // returned, so files remain unlisted — decided on an admitted
                 // file, never on `out.len() >= limit` alone. Checked before
@@ -473,6 +497,17 @@ pub fn list_files_matching(
     deadline: Option<Instant>,
     admit: impl Fn(&str) -> bool,
 ) -> (Vec<String>, InventoryTruncation) {
+    list_files_with_directory_filter(dir, limit, deadline, |rel, is_dir| is_dir || admit(rel))
+}
+
+/// Like `list_files_matching`, also allowing the filesystem walker to prune
+/// a deliberately excluded directory without traversing its contents.
+pub(crate) fn list_files_with_directory_filter(
+    dir: &Path,
+    limit: usize,
+    deadline: Option<Instant>,
+    admit: impl Fn(&str, bool) -> bool,
+) -> (Vec<String>, InventoryTruncation) {
     // `git ls-files` already honors the project's ignore rules, so its listing
     // only needs the predicate; the walk applies it per file as it goes.
     //
@@ -495,9 +530,10 @@ pub fn list_files_matching(
     // killed when it overruns, post-processing stops when it expires, and an
     // `Absent` result sends the walk through with the same already-expired
     // deadline so the truncation is reported instead of the overrun hidden.
-    let (mut files, mut truncation) = match git_inventory(dir, deadline, &admit) {
+    let (mut files, mut truncation) = match git_inventory(dir, deadline, &|path| admit(path, false))
+    {
         GitInventory::Present(files, trunc) => (files, trunc),
-        GitInventory::Absent => walk_inventory(dir, limit, deadline, admit),
+        GitInventory::Absent => walk_inventory_with_filter(dir, limit, deadline, admit),
     };
     if files.len() > limit {
         truncation.limit = true;
@@ -509,6 +545,25 @@ pub fn list_files_matching(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_directory_filter_prunes_before_examining_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("exclude/nested")).unwrap();
+        std::fs::write(root.join("exclude/nested/source.rs"), "fn hidden() {}").unwrap();
+        std::fs::write(root.join("keep.rs"), "fn visible() {}").unwrap();
+
+        let (files, truncation) = walk_inventory_with_filter(root, 1, None, |rel, is_dir| {
+            assert!(
+                !rel.starts_with("exclude/"),
+                "excluded directory was traversed"
+            );
+            !(is_dir && rel == "exclude")
+        });
+        assert_eq!(files, ["keep.rs"]);
+        assert!(!truncation.deadline && !truncation.limit && !truncation.skip);
+    }
 
     /// A command that exits immediately, so `run_captured` has something cheap
     /// to drive that is not git.

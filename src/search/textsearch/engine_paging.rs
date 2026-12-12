@@ -33,7 +33,7 @@ pub(crate) fn scan_file(
     index: Option<&TextIndex>,
     root_canonical: Option<&std::path::Path>,
 ) -> Option<FileResult> {
-    if !index_candidate_contained(candidate, root_canonical) {
+    if !index_candidate_contained(candidate, root_canonical, index.is_some()) {
         return None;
     }
     // Text search keeps its historical shape: a file it cannot read is a

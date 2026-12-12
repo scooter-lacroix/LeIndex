@@ -12,11 +12,13 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
-const { execFileSync, execSync } = require('child_process');
-const zlib = require('zlib');
+const { execFileSync } = require('child_process');
+const { pipeline } = require('stream/promises');
+const { StringDecoder } = require('string_decoder');
 const pkg = require('./package.json');
 
 const BIN_DIR = path.join(__dirname, 'bin');
+const LOCK_DIR = path.join(__dirname, '.leindex-postinstall.lock');
 // VAL-NPM-002: bundled ORT shared libraries are extracted here so the
 // worker discovers ORT via its bundled/sibling-library path without
 // requiring the user to run `leindex setup`.
@@ -24,6 +26,10 @@ const LIB_DIR = path.join(__dirname, 'lib');
 const GITHUB_API_BASE = 'https://api.github.com/repos/scooter-lacroix/LeIndex';
 const DEFAULT_RELEASE_SELECTOR = 'latest';
 const MAX_REDIRECTS = 5;
+const RELEASE_LOOKUP_TIMEOUT_MS = 30_000;
+// Only release API JSON, not downloads. This leaves room for GitHub's
+// 1,000 release assets and is far above this repository's release metadata.
+const MAX_RELEASE_METADATA_BYTES = 8 * 1024 * 1024;
 
 /**
  * The unversioned ONNX Runtime shared library name on the current platform.
@@ -68,12 +74,19 @@ function isOrtBundleLibraryName(name) {
 }
 
 function hasBundledOrtRuntime(libDir = LIB_DIR) {
-  try {
-    return fs.existsSync(libDir)
-      && fs.readdirSync(libDir).some(isOrtRuntimeLibraryName);
-  } catch (_) {
-    return false;
-  }
+  // The launchers look up the canonical name, not a versioned sibling.
+  // stat follows the symlink chain shipped in official Unix bundles.
+  return getOrtLibNames().some((name) => {
+    const candidate = path.join(libDir, name);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile() || stat.size === 0) return false;
+      fs.accessSync(candidate, fs.constants.R_OK);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  });
 }
 
 function bundledAssetsComplete(libDir = LIB_DIR) {
@@ -249,13 +262,13 @@ function getPlatform() {
   if (!platforms[platform]) {
     console.error(`❌ Unsupported platform: ${platform}`);
     console.error('   LeIndex supports: macOS, Linux, Windows');
-    process.exit(1);
+    throw new Error('Unsupported platform or architecture');
   }
   
   if (!architectures[arch]) {
     console.error(`❌ Unsupported architecture: ${arch}`);
     console.error('   LeIndex supports: x64, arm64');
-    process.exit(1);
+    throw new Error('Unsupported platform or architecture');
   }
   
   return {
@@ -270,12 +283,23 @@ function getBinaryName() {
 
 function requestResponse(url, options = {}, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    https.get(url, options, (response) => {
+    const request = https.get(url, options, (response) => {
+      if (options.signal?.aborted) {
+        const error = new Error('GitHub release metadata request was aborted');
+        error.name = 'AbortError';
+        error.code = 'ABORT_ERR';
+        reject(error);
+        response.destroy();
+        return;
+      }
       const statusCode = response.statusCode || 0;
       const isRedirect = [301, 302, 303, 307, 308].includes(statusCode);
 
       if (isRedirect && response.headers.location) {
-        response.resume();
+        // Metadata does not need the redirect body. Closing it also disposes
+        // an unfinished previous hop even if the next request finishes first.
+        if (options.signal) response.destroy();
+        else response.resume();
 
         if (redirectCount >= MAX_REDIRECTS) {
           const error = new Error(`Too many redirects while fetching ${url}`);
@@ -289,93 +313,189 @@ function requestResponse(url, options = {}, redirectCount = 0) {
       }
 
       resolve(response);
-    }).on('error', reject);
+    });
+    request.on('error', reject);
+    if (options.signal) request.once('close', () => request.off('error', reject));
   });
 }
 
 async function downloadFile(url, dest) {
-  return new Promise((resolve, reject) => {
-    const file = fs.createWriteStream(dest);
+  const response = await requestResponse(url);
+  if (response.statusCode !== 200) {
+    response.resume();
+    throw new Error(`Download failed: HTTP ${response.statusCode}`);
+  }
+  const totalSize = Number.parseInt(response.headers['content-length'], 10);
+  let downloadedSize = 0;
+  response.on('data', (chunk) => {
+    if (totalSize) {
+      downloadedSize += chunk.length;
+      process.stdout.write(`\r   Downloading... ${Math.round(downloadedSize / totalSize * 100)}%`);
+    }
+  });
+  await pipeline(response, fs.createWriteStream(dest, { flags: 'wx' }));
+  process.stdout.write('\n');
+}
 
-    requestResponse(url).then((response) => {
-      if (response.statusCode !== 200) {
-        response.resume();
-        fs.unlink(dest, () => {});
-        reject(new Error(`Download failed: HTTP ${response.statusCode}`));
+function isReleaseTransportUnavailable(code) {
+  switch (code) {
+    case 'EAI_AGAIN':
+    case 'ENOTFOUND':
+    case 'ECONNABORTED':
+    case 'ECONNREFUSED':
+    case 'ECONNRESET':
+    case 'EHOSTUNREACH':
+    case 'ENETDOWN':
+    case 'ENETUNREACH':
+    case 'ETIMEDOUT':
+    case 'ERR_STREAM_PREMATURE_CLOSE':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isGitHubSecondaryRateLimit(body) {
+  try {
+    const message = JSON.parse(body)?.message;
+    const notice = 'You have exceeded a secondary rate limit.';
+    const retryNotice = `${notice} Please wait a few minutes before you try again.`;
+    if (message === notice || message === retryNotice) return true;
+    // GitHub REST may append a support request ID. Do not match arbitrary suffixes.
+    return typeof message === 'string' && message.startsWith(`${retryNotice} `)
+      && /^If you reach out to GitHub Support for help, please include the request ID (?:[0-9A-F]+:){3,4}[0-9A-F]+\.$/
+        .test(message.slice(retryNotice.length + 1));
+  } catch (_) {
+    return false;
+  }
+}
+
+function githubApiFailure(response, body = '') {
+  const status = response.statusCode;
+  const error = new Error(`GitHub API request failed: HTTP ${status}`);
+  error.code = 'GITHUB_API';
+  error.statusCode = status;
+  const exhausted = response.headers['x-ratelimit-remaining'] === '0';
+  const retryAfter = /^\d+$/.test(response.headers['retry-after'] ?? '');
+  error.releaseLookupUnavailable = status === 429 || (status >= 500 && status < 600)
+    || (status === 403 && (exhausted || retryAfter || isGitHubSecondaryRateLimit(body)));
+  return error;
+}
+
+function releaseMetadataSizeFailure(response) {
+  const maxMiB = MAX_RELEASE_METADATA_BYTES / (1024 * 1024);
+  const error = new Error(`GitHub release metadata (HTTP ${response.statusCode}) exceeds the ${maxMiB} MiB response limit`);
+  error.code = 'GITHUB_METADATA_SIZE';
+  return error;
+}
+
+function readReleaseResponse(response) {
+  const declared = response.headers['content-length'];
+  if (typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > MAX_RELEASE_METADATA_BYTES) {
+    response.destroy();
+    throw releaseMetadataSizeFailure(response);
+  }
+
+  return new Promise((resolve, reject) => {
+    const decoder = new StringDecoder('utf8');
+    let body = '';
+    let size = 0;
+    const cleanup = () => {
+      response.off('data', onData);
+      response.off('end', onEnd);
+      response.off('error', onError);
+      response.off('close', onClose);
+    };
+    const onData = (chunk) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > MAX_RELEASE_METADATA_BYTES) {
+        onError(releaseMetadataSizeFailure(response));
+        response.destroy();
         return;
       }
-
-      const totalSize = parseInt(response.headers['content-length'], 10);
-      let downloadedSize = 0;
-
-      response.on('data', (chunk) => {
-        downloadedSize += chunk.length;
-        if (totalSize) {
-          const percent = Math.round((downloadedSize / totalSize) * 100);
-          process.stdout.write(`\r   Downloading... ${percent}%`);
-        }
-      });
-
-      response.pipe(file);
-
-      file.on('finish', () => {
-        process.stdout.write('\n');
-        file.close();
-        resolve();
-      });
-
-      file.on('error', (err) => {
-        fs.unlink(dest, () => {});
-        reject(err);
-      });
-
-      response.on('error', (err) => {
-        fs.unlink(dest, () => {});
-        reject(err);
-      });
-    }).catch((err) => {
-      fs.unlink(dest, () => {});
-      reject(err);
-    });
+      body += decoder.write(bytes);
+    };
+    const onEnd = () => { cleanup(); resolve(body + decoder.end()); };
+    const onError = (error) => { cleanup(); reject(error); };
+    const onClose = () => {
+      const error = new Error('GitHub release metadata response closed before it finished');
+      error.code = 'ERR_STREAM_PREMATURE_CLOSE';
+      onError(error);
+    };
+    response.once('end', onEnd);
+    response.once('error', onError);
+    response.once('close', onClose);
+    response.on('data', onData);
   });
 }
 
 async function fetchJson(url) {
+  const controller = new AbortController();
   const options = {
+    signal: controller.signal,
     headers: {
       'User-Agent': '@leindex/mcp installer',
       'Accept': 'application/vnd.github+json'
     }
   };
-  const response = await requestResponse(url, options);
-  let body = '';
-
-  return new Promise((resolve, reject) => {
-    response.on('data', (chunk) => {
-      body += chunk.toString();
-    });
-
-    response.on('end', () => {
-      if (response.statusCode !== 200) {
-        const error = new Error(`GitHub API request failed: HTTP ${response.statusCode}`);
-        error.code = 'GITHUB_API';
-        reject(error);
-        return;
-      }
-
-      try {
-        resolve(JSON.parse(body));
-      } catch (error) {
-        error.code = 'GITHUB_API';
-        reject(error);
-      }
-    });
-
-    response.on('error', (error) => {
-      error.code = 'GITHUB_API';
+  let response;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      // A known non-OK status is still authoritative, even if its body stalled.
+      const error = response?.statusCode && response.statusCode !== 200
+        ? githubApiFailure(response)
+        : Object.assign(new Error('GitHub release metadata lookup timed out'), {
+          code: 'ETIMEDOUT',
+          releaseLookupUnavailable: true,
+        });
       reject(error);
-    });
+      controller.abort();
+      response?.destroy();
+    }, RELEASE_LOOKUP_TIMEOUT_MS);
   });
+
+  async function lookup() {
+    try {
+      response = await requestResponse(url, options);
+    } catch (error) {
+      if (isReleaseTransportUnavailable(error.code)) error.releaseLookupUnavailable = true;
+      throw error;
+    }
+    if (controller.signal.aborted) {
+      response.destroy();
+      return;
+    }
+
+    let body;
+    try {
+      body = await readReleaseResponse(response);
+    } catch (error) {
+      if (error.code === 'GITHUB_METADATA_SIZE') throw error;
+      // Headers remain authoritative; an incomplete body cannot add a diagnostic.
+      if (response.statusCode && response.statusCode !== 200) throw githubApiFailure(response);
+      if (response.statusCode === 200 && isReleaseTransportUnavailable(error.code)) {
+        error.releaseLookupUnavailable = true;
+      }
+      error.code = 'GITHUB_API';
+      throw error;
+    }
+    if (controller.signal.aborted) return;
+    if (response.statusCode !== 200) throw githubApiFailure(response, body);
+    try {
+      return JSON.parse(body);
+    } catch (error) {
+      error.code = 'GITHUB_API';
+      throw error;
+    }
+  }
+
+  try {
+    return await Promise.race([lookup(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function downloadText(url) {
@@ -401,7 +521,7 @@ async function downloadText(url) {
 }
 
 function getRequestedRelease() {
-  return process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL || DEFAULT_RELEASE_SELECTOR;
+  return parseReleaseVersion(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL || DEFAULT_RELEASE_SELECTOR);
 }
 
 /**
@@ -431,13 +551,13 @@ function parseReleaseVersion(tagName) {
 async function resolveReleaseConfig(platform, arch, requestedRelease = getRequestedRelease()) {
   const endpoint = requestedRelease === 'latest'
     ? `${GITHUB_API_BASE}/releases/latest`
-    : `${GITHUB_API_BASE}/releases/tags/v${requestedRelease}`;
+    : `${GITHUB_API_BASE}/releases/tags/${encodeURIComponent(`v${requestedRelease}`)}`;
   let release;
 
   try {
     release = await fetchJson(endpoint);
   } catch (error) {
-    if (error.code === 'GITHUB_API' && /HTTP 404/.test(error.message)) {
+    if (error.code === 'GITHUB_API' && error.statusCode === 404) {
       const notFoundError = new Error(
         requestedRelease === 'latest'
           ? 'No GitHub release is published yet for the latest channel'
@@ -450,7 +570,11 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
     throw error;
   }
 
-  const version = parseReleaseVersion(release.tag_name);
+  const tag = release.tag_name;
+  const version = parseReleaseVersion(tag);
+  if (requestedRelease !== DEFAULT_RELEASE_SELECTOR && version !== requestedRelease) {
+    throw new Error(`GitHub returned release ${version}, expected ${requestedRelease}`);
+  }
   const checksumAsset = release.assets.find((asset) => asset.name === 'SHA256SUMS');
 
   if (!checksumAsset) {
@@ -468,6 +592,7 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
       selector: requestedRelease,
       source: requestedRelease === 'latest' ? 'github-latest' : 'github-versioned',
       version,
+      tag,
       assetName: bundleAssetName,
       bundleUrl: bundleAsset.browser_download_url,
       checksumUrl: checksumAsset.browser_download_url,
@@ -482,6 +607,7 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
   if (!legacyAsset) {
     const error = new Error(`Release asset not found: ${bundleAssetName} (tried legacy ${legacyAssetName} too)`);
     error.code = 'RELEASE_ASSET';
+    error.releaseVersion = version;
     throw error;
   }
 
@@ -489,11 +615,25 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
     selector: requestedRelease,
     source: requestedRelease === 'latest' ? 'github-latest' : 'github-versioned',
     version,
+    tag,
     assetName: legacyAssetName,
     binaryUrl: legacyAsset.browser_download_url,
     checksumUrl: checksumAsset.browser_download_url,
     isBundle: false
   };
+}
+
+function isExpectedReleaseAssetUrl(raw, tag, assetName) {
+  try {
+    const url = new URL(raw);
+    const parts = url.pathname.split('/').map(decodeURIComponent);
+    return url.origin === 'https://github.com' && !url.username && !url.password
+      && parts.length === 7 && parts[1].toLowerCase() === 'scooter-lacroix'
+      && parts[2].toLowerCase() === 'leindex' && parts[3] === 'releases' && parts[4] === 'download'
+      && parts[5] === tag && parts[6] === assetName;
+  } catch (_) {
+    return false;
+  }
 }
 
 function parseExpectedChecksum(checksumText, assetName) {
@@ -534,7 +674,7 @@ function verifyChecksum(filePath, expectedChecksum) {
 }
 
 /**
- * Extract a tar.gz bundle using Node's built-in zlib + tar parsing.
+ * List and check the members before extracting with system tar.
  * Places bundle contents in a temporary extraction directory for validation.
  */
 function extractTarGz(archivePath, destDir) {
@@ -578,201 +718,206 @@ function extractZip(archivePath, destDir) {
   }
 }
 
+// Use the package filesystem so commits and restorations are renames.
+async function withInstallStaging(action) {
+  const staging = fs.mkdtempSync(path.join(__dirname, '.leindex-install-'));
+  let retain = false;
+  try {
+    return await action(staging);
+  } catch (error) {
+    retain = error.code === 'INSTALL_ROLLBACK';
+    throw error;
+  } finally {
+    if (!retain) {
+      try {
+        fs.rmSync(staging, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`   ⚠ Could not clean installer staging: ${error.message}`);
+      }
+    }
+  }
+}
+
+function destinationExists(destination) {
+  try {
+    fs.lstatSync(destination); // Include dangling links.
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+// Called with the postinstall lock held. This restores an interrupted series
+// of synchronous renames on a caught failure, not after a process/power loss.
+function publishInstall(staging, updates) {
+  const changes = [];
+  try {
+    for (const [source, destination] of updates) {
+      const entry = {
+        destination,
+        backup: path.join(staging, `backup-${changes.length}`),
+        saved: false,
+        published: false,
+      };
+      changes.push(entry);
+      if (destinationExists(destination)) {
+        fs.renameSync(destination, entry.backup);
+        entry.saved = true;
+      }
+      if (source !== null) {
+        fs.renameSync(source, destination);
+        entry.published = true;
+      }
+    }
+  } catch (error) {
+    const failures = [];
+    const retainedBackups = [];
+    for (const entry of changes.reverse()) {
+      try {
+        if (entry.published) fs.rmSync(entry.destination, { recursive: true, force: true });
+        if (entry.saved) fs.renameSync(entry.backup, entry.destination);
+      } catch (restoreError) {
+        failures.push(`${entry.destination}: ${restoreError.message}`);
+        if (entry.saved) {
+          retainedBackups.push(`${JSON.stringify(entry.backup)} -> ${JSON.stringify(entry.destination)}`);
+        }
+      }
+    }
+    if (failures.length) {
+      const backups = retainedBackups.length
+        ? `\n   Previous installation backups (retained copy -> original path):\n   ${retainedBackups.join('\n   ')}`
+        : '';
+      const rollbackError = new Error(
+        `Publish failed: ${error.message}; rollback could not finish: ${failures.join('; ')}. `
+        + `Staging retained at ${JSON.stringify(staging)}. Keep this directory until installation recovery is complete.${backups}`
+      );
+      rollbackError.code = 'INSTALL_ROLLBACK';
+      throw rollbackError;
+    }
+    throw error;
+  }
+}
+
+function readBinaryVersion(binary) {
+  // The CLI normally runs its onboarding hook even on --version.
+  return execFileSync(binary, ['--version'], {
+    encoding: 'utf8',
+    env: { ...process.env, LEINDEX_SKIP_POST_INSTALL_HOOK: '1' },
+  }).trim();
+}
+
+function verifyBinaryVersion(binary, expectedVersion) {
+  const output = readBinaryVersion(binary);
+  if (output !== `leindex ${expectedVersion}`) {
+    throw new Error(`Executable version mismatch: expected ${expectedVersion}, got ${output}`);
+  }
+  return output;
+}
+
+async function prepareReleaseAsset(url, release, destination) {
+  await downloadFile(url, destination);
+  const checksumText = await downloadText(release.checksumUrl);
+  verifyChecksum(destination, parseExpectedChecksum(checksumText, release.assetName));
+}
+
+function stageExecutable(source, destination, label) {
+  copyRegularBundledFile(source, destination, label);
+  if (process.platform !== 'win32') fs.chmodSync(destination, 0o755);
+}
+
 /**
- * Install from a bundle archive: extract and place binaries + ORT libraries.
+ * Prepare and verify package-shaped bin/ and lib/ under staging before
+ * touching the live installation. Keep wrapper scripts out of the updates.
  */
 async function installFromBundle(release) {
-  const tempDir = path.join(BIN_DIR, '.bundle-tmp');
-  const archiveExt = release.assetName.endsWith('.zip') ? '.zip' : '.tar.gz';
-  const safeAssetName = assertSafeArchiveFileName(release.assetName);
-  const archivePath = path.join(tempDir, safeAssetName);
-
-  // Clean up any previous attempt
-  if (fs.existsSync(tempDir)) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  }
-  fs.mkdirSync(tempDir, { recursive: true });
-
-  try {
+  await withInstallStaging(async (staging) => {
+    const asset = assertSafeArchiveFileName(release.assetName);
+    const archive = path.join(staging, asset);
+    const extracted = path.join(staging, 'extracted');
+    fs.mkdirSync(extracted);
     console.log(`   Downloading bundle from: ${release.bundleUrl}\n`);
-    await downloadFile(release.bundleUrl, archivePath);
-
-    // Verify archive checksum
-    const checksumText = await downloadText(release.checksumUrl);
-    const expectedChecksum = parseExpectedChecksum(checksumText, release.assetName);
-    verifyChecksum(archivePath, expectedChecksum);
+    await prepareReleaseAsset(release.bundleUrl, release, archive);
     console.log('   ✓ Bundle checksum verified');
 
-    // Extract
-    if (archiveExt === '.zip') {
-      extractZip(archivePath, tempDir);
-    } else {
-      extractTarGz(archivePath, tempDir);
-    }
+    if (asset.endsWith('.zip')) extractZip(archive, extracted);
+    else extractTarGz(archive, extracted);
 
-    // Find the extracted bundle directory (leindex-VERSION-PLATFORM)
-    const extractedDirs = fs.readdirSync(tempDir).filter(name => 
-      name.startsWith('leindex-') && fs.statSync(path.join(tempDir, name)).isDirectory()
+    const name = fs.readdirSync(extracted).find((entry) =>
+      entry.startsWith('leindex-') && fs.lstatSync(path.join(extracted, entry)).isDirectory()
     );
-
-    if (extractedDirs.length === 0) {
-      throw new Error('Bundle archive did not contain expected directory');
-    }
-
-    const bundleDir = path.join(tempDir, extractedDirs[0]);
-
-    // Install binaries
-    if (!fs.existsSync(BIN_DIR)) {
-      fs.mkdirSync(BIN_DIR, { recursive: true });
-    }
-
+    if (!name) throw new Error('Bundle archive did not contain expected directory');
+    const bundle = path.join(extracted, name);
+    const stageBin = path.join(staging, 'bin');
+    const stageLib = path.join(staging, 'lib');
+    fs.mkdirSync(stageBin);
+    fs.mkdirSync(stageLib);
     const binaryName = getBinaryName();
-    const srcBinary = path.join(bundleDir, 'bin', binaryName);
+    const binary = path.join(stageBin, binaryName);
+    stageExecutable(path.join(bundle, 'bin', binaryName), binary, 'binary');
 
-    if (fs.existsSync(srcBinary)) {
-      copyRegularBundledFile(srcBinary, path.join(BIN_DIR, binaryName), 'binary');
-      if (process.platform !== 'win32') {
-        fs.chmodSync(path.join(BIN_DIR, binaryName), 0o755);
-      }
-      console.log('   ✓ Main binary installed');
-    } else {
-      throw new Error(`Main binary not found in bundle: bin/${binaryName}`);
-    }
-
-    // The ONNX embed worker is built into the main binary (hidden re-exec
-    // token), so there is no separate worker to install.
-    console.log('   ✓ Worker mode built into the main binary (no separate worker)');
-
-    // `leindex` launches the per-user daemon as a sibling executable, so
-    // `leindexd` must land next to it. The daemon is Unix-only: Windows bundles
-    // do not carry it, and a missing one just means the client serves inline.
+    const updates = [[stageLib, LIB_DIR]];
+    const srcDaemon = path.join(bundle, 'bin', 'leindexd');
     if (process.platform !== 'win32') {
-      const srcDaemon = path.join(bundleDir, 'bin', 'leindexd');
-      if (fs.existsSync(srcDaemon)) {
-        copyRegularBundledFile(srcDaemon, path.join(BIN_DIR, 'leindexd'), 'daemon binary');
-        fs.chmodSync(path.join(BIN_DIR, 'leindexd'), 0o755);
-        console.log('   ✓ Daemon binary installed');
-      } else {
-        console.log('   ⚠ leindexd not found in bundle; the shared daemon is unavailable');
-      }
+      if (!destinationExists(srcDaemon)) throw new Error('Unix release bundle is missing bin/leindexd');
+      const daemon = path.join(stageBin, 'leindexd');
+      stageExecutable(srcDaemon, daemon, 'daemon binary');
+      if (!hasUsableDaemon(daemon)) throw new Error('Unix release bundle did not provide a usable bin/leindexd');
+      updates.push([daemon, path.join(BIN_DIR, 'leindexd')]);
     }
 
-    // VAL-NPM-002: Install bundled ORT shared libraries under `lib/`.
-    // The worker's sibling-directory discovery path looks for
-    // `libonnxruntime.{so,dylib,dll}` here, so the package works with
-    // neural embeddings enabled without requiring `npm run setup` first.
-    const srcLib = path.join(bundleDir, 'lib');
-    if (fs.existsSync(srcLib)) {
-      if (!fs.existsSync(LIB_DIR)) {
-        fs.mkdirSync(LIB_DIR, { recursive: true });
-      }
-      const libFiles = fs.readdirSync(srcLib);
-      const bundledOrtFiles = libFiles.filter(isOrtBundleLibraryName);
-      const ignoredLibFiles = libFiles.filter((file) => !isOrtBundleLibraryName(file));
-      if (!bundledOrtFiles.some(isOrtRuntimeLibraryName)) {
-        throw new Error('bundle lib/ directory did not contain any ORT runtime libraries');
-      }
-
-      // Clean stale lib/ entries only after validating the incoming bundle.
-      for (const stale of fs.readdirSync(LIB_DIR)) {
-        const stalePath = path.join(LIB_DIR, stale);
-        try {
-          fs.rmSync(stalePath, { recursive: true, force: true });
-        } catch (_) {
-          // Non-fatal: leave the stale entry in place if we can't remove it.
-        }
-      }
-
-      if (ignoredLibFiles.length > 0) {
-        console.log(`   ⚠ Ignoring non-ORT bundle library entries: ${ignoredLibFiles.join(', ')}`);
-      }
-
-      let copiedCount = 0;
-      let symlinkCount = 0;
-      let copiedRuntimeCount = 0;
-      for (const file of bundledOrtFiles) {
-        const srcEntry = path.join(srcLib, file);
-        const dstEntry = path.join(LIB_DIR, file);
-        try {
-          const kind = copyBundledEntry(srcEntry, dstEntry);
-          if (isOrtRuntimeLibraryName(file)) {
-            copiedRuntimeCount += 1;
-          }
-          if (kind === 'symlink') {
-            symlinkCount += 1;
-          } else {
-            copiedCount += 1;
-          }
-        } catch (err) {
-          console.log(`   ⚠ Failed to copy bundled library entry ${file}: ${err.message}`);
-        }
-      }
-      console.log(`   ✓ ORT runtime libraries installed (${copiedCount} files, ${symlinkCount} symlinks) under lib/`);
-      if (copiedRuntimeCount === 0) {
-        throw new Error('failed to install any ORT runtime libraries from bundle lib/ directory');
-      }
-    } else {
-      throw new Error('ORT libraries not found in release bundle lib/ directory');
+    const srcLib = path.join(bundle, 'lib');
+    for (const file of fs.readdirSync(srcLib).filter(isOrtBundleLibraryName)) {
+      copyBundledEntry(path.join(srcLib, file), path.join(stageLib, file));
     }
+    // Check final targets, not only file names: versioned library symlinks
+    // can be present even if the archive omitted their target.
+    if (!hasBundledOrtRuntime(stageLib)) throw new Error('Bundle lib/ did not contain a usable ORT runtime library');
 
-    // Verify main binary works
-    const binaryPath = path.join(BIN_DIR, binaryName);
-    const version = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' }).trim();
+    const version = verifyBinaryVersion(binary, release.version);
+    updates.push([binary, path.join(BIN_DIR, binaryName)]);
+    publishInstall(staging, updates);
     console.log(`   ✓ LeIndex installed from ${release.source}: ${version}`);
     console.log('\n📦 Installation complete!');
     console.log('   Bundle includes: main binary, ONNX worker, and ONNX Runtime libraries.');
     console.log('   Run npm run setup to provision the Qwen3 model and select a provider.');
     console.log('   Add this package to your MCP configuration to use LeIndex.');
-
-  } finally {
-    // Clean up temp directory
-    if (fs.existsSync(tempDir)) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  }
+  });
 }
 
-/**
- * Legacy install from bare binary (pre-bundle releases).
- */
+/** Legacy install from bare binary (pre-bundle releases). */
 async function installFromBinary(release) {
-  const binaryName = getBinaryName();
-  const binaryPath = path.join(BIN_DIR, binaryName);
-  const tempBinaryPath = path.join(BIN_DIR, `${binaryName}.download`);
-
-  if (fs.existsSync(tempBinaryPath)) {
-    fs.unlinkSync(tempBinaryPath);
-  }
-
-  console.log(`   Downloading from: ${release.binaryUrl}\n`);
-  await downloadFile(release.binaryUrl, tempBinaryPath);
-  const checksumText = await downloadText(release.checksumUrl);
-  const expectedChecksum = parseExpectedChecksum(checksumText, release.assetName);
-  verifyChecksum(tempBinaryPath, expectedChecksum);
-
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tempBinaryPath, 0o755);
-  }
-
-  fs.renameSync(tempBinaryPath, binaryPath);
-
-  const version = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' }).trim();
-  console.log(`   ✓ LeIndex installed from ${release.source}: ${version}`);
-  console.log('\n📦 Installation complete (legacy binary format).');
-  console.log('   Add this package to your MCP configuration to use LeIndex.');
+  await withInstallStaging(async (staging) => {
+    const binaryName = getBinaryName();
+    const binary = path.join(staging, binaryName);
+    console.log(`   Downloading from: ${release.binaryUrl}\n`);
+    await prepareReleaseAsset(release.binaryUrl, release, binary);
+    if (process.platform !== 'win32') fs.chmodSync(binary, 0o755);
+    const version = verifyBinaryVersion(binary, release.version);
+    // A bare release did not ship either asset. Quarantine any previously
+    // bundled runtime and daemon rather than running them with another
+    // version of the main binary. A caught failure restores both.
+    const updates = [[null, LIB_DIR]];
+    if (process.platform !== 'win32') updates.push([null, path.join(BIN_DIR, 'leindexd')]);
+    updates.push([binary, path.join(BIN_DIR, binaryName)]);
+    publishInstall(staging, updates);
+    console.log(`   ✓ LeIndex installed from ${release.source}: ${version}`);
+    console.log('\n📦 Installation complete (legacy format; no bundled daemon or ORT).');
+    console.log('   Add this package to your MCP configuration to use LeIndex.');
+  });
 }
 
 function parseLeindexVersion(output) {
-  const match = String(output).match(/leindex\s+([0-9]+\.[0-9]+\.[0-9]+)/);
+  const match = String(output).match(/^leindex ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)$/);
   return match ? match[1] : null;
 }
 
-function existingBinaryMatchesPackage(binaryPath) {
+function existingBinaryMatchesVersion(binaryPath, expectedVersion) {
   try {
-    const output = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' }).trim();
+    const output = readBinaryVersion(binaryPath);
     const version = parseLeindexVersion(output);
     return {
-      ok: version === pkg.version,
+      ok: version === expectedVersion,
       version,
       output,
     };
@@ -786,11 +931,62 @@ function existingBinaryMatchesPackage(binaryPath) {
 }
 
 async function install() {
+  // Non-recursive mkdir is atomic between cooperating postinstalls. Do not
+  // infer stale ownership from a PID or age, or remove an unknown lock.
+  const recovery = 'Confirm no installer is running and recover any retained staging backups before removing the empty lock directory and retrying.';
+  try {
+    fs.mkdirSync(LOCK_DIR);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    throw new Error(`LeIndex install lock exists at ${LOCK_DIR}. ${recovery}`);
+  }
+
+  let retain = false;
+  try {
+    await installLocked();
+  } catch (error) {
+    retain = error.code === 'INSTALL_ROLLBACK';
+    if (retain) console.error(`Install lock retained at ${LOCK_DIR}. ${recovery}`);
+    throw error;
+  } finally {
+    if (!retain) {
+      try {
+        fs.rmdirSync(LOCK_DIR);
+      } catch (error) {
+        console.error(`Failed to release install lock at ${LOCK_DIR}: ${error.message}. ${recovery}`);
+        process.exitCode = 1;
+      }
+    }
+  }
+}
+
+function hasUsableDaemon(daemonPath) {
+  try {
+    const stat = fs.lstatSync(daemonPath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    fs.accessSync(daemonPath, fs.constants.X_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function logExistingInstallation(existing, needsDaemon) {
+  console.log(`   ✓ LeIndex already installed: ${existing.output}`);
+  console.log('   ✓ Bundled ORT runtime assets present');
+  if (needsDaemon) console.log('   ✓ Daemon binary present');
+  console.log('\n📦 Installation complete!');
+  console.log('   Add this package to your MCP configuration to use LeIndex.');
+}
+
+async function installLocked() {
   console.log('🔧 LeIndex MCP Installer');
   console.log(`   Wrapper version: ${pkg.version}`);
   const { platform, arch } = getPlatform();
   console.log(`   Platform: ${platform} (${arch})`);
-  console.log(`   Binary selector: ${getRequestedRelease()}\n`);
+  const selector = getRequestedRelease();
+  const explicitlySelected = Boolean(process.env.LEINDEX_BINARY_VERSION || process.env.LEINDEX_BINARY_CHANNEL);
+  console.log(`   Binary selector: ${selector}\n`);
   
   // Ensure bin directory exists
   if (!fs.existsSync(BIN_DIR)) {
@@ -808,49 +1004,55 @@ async function install() {
   // own inline server with no diagnostic anywhere).
   const daemonPath = path.join(BIN_DIR, 'leindexd');
   const needsDaemon = process.platform !== 'win32';
-  if (fs.existsSync(binaryPath)) {
-    const existing = existingBinaryMatchesPackage(binaryPath);
+  const hadBinary = destinationExists(binaryPath);
+  let resolved = null;
+  let completeAlternate = null;
+  if (hadBinary) {
+    // Leave the ordinary complete postinstall offline. An explicit latest
+    // request, unlike the default fallback, asks to resolve the current tag.
+    if (explicitlySelected && selector === DEFAULT_RELEASE_SELECTOR) {
+      resolved = await resolveReleaseConfig(platform, arch, selector);
+    }
+    const expectedVersion = resolved?.version ?? (selector === DEFAULT_RELEASE_SELECTOR ? pkg.version : selector);
+    const existing = existingBinaryMatchesVersion(binaryPath, expectedVersion);
 
     const hasAssets = bundledAssetsComplete();
-    const hasDaemon = !needsDaemon || fs.existsSync(daemonPath);
+    const hasDaemon = !needsDaemon || hasUsableDaemon(daemonPath);
 
     // Resolution shared between the repair guard below and the install at
     // the bottom: one GitHub round-trip for the repair path, and one
     // authoritative answer for both decisions. Null when the guard never
     // ran (fresh install, or the binary needed replacing outright) — the
     // install then resolves for itself, and the fast path pays no resolve.
-    let resolved = null;
     let resolveFailed = false;
 
-    if (existing.ok && hasAssets && hasDaemon) {
-      console.log(`   ✓ LeIndex already installed: ${existing.output}`);
-      console.log('   ✓ Bundled ORT runtime assets present');
-      if (needsDaemon) {
-        console.log('   ✓ Daemon binary present');
-      }
-      console.log('\n📦 Installation complete!');
-      console.log('   Add this package to your MCP configuration to use LeIndex.');
+    const complete = hasAssets && hasDaemon;
+    if (existing.ok && complete) {
+      logExistingInstallation(existing, needsDaemon);
       return;
     }
 
     if (!existing.ok) {
-      console.log(
-        `   ⚠ Existing LeIndex binary is stale or unreadable: ${existing.version || existing.output}`
-      );
-      console.log(`   Reinstalling binary for package version ${pkg.version}...`);
+      // A prior default install may have selected GitHub's latest bundle
+      // rather than the wrapper version. Compare with the resolved release
+      // below before replacing a complete installation.
+      if (!explicitlySelected && existing.version && complete) {
+        completeAlternate = existing;
+      } else {
+        console.log(
+          `   ⚠ Existing LeIndex binary is stale or unreadable: ${existing.version || existing.output}`
+        );
+        console.log(`   Reinstalling binary for version ${expectedVersion}...`);
+      }
     } else {
-      // Binary is current; the gap is daemon or ORT assets. Before deleting
-      // a working binary, check what the resolved release could actually
-      // install: a legacy bare-binary release ships neither leindexd nor
-      // the ORT bundle, so reinstalling from it recreates the exact same
-      // incomplete state — deleting first would turn every install run
-      // into an endless download loop that keeps "repairing" nothing.
+      // A legacy release cannot restore a missing daemon or runtime.
       const gap = !hasAssets
         ? 'Bundled ORT runtime assets missing'
-        : 'Daemon binary (leindexd) missing';
+        : 'Daemon binary (leindexd) missing or not executable';
       try {
-        resolved = await resolveReleaseConfig(platform, arch);
-      } catch (_) {
+        resolved ??= await resolveReleaseConfig(platform, arch, selector);
+      } catch (error) {
+        if (error.code === 'GITHUB_METADATA_SIZE') throw error;
         resolveFailed = true;
       }
 
@@ -867,7 +1069,7 @@ async function install() {
       // binary in place and report, rather than gambling it on the cargo
       // fallback below.
       if (resolveFailed) {
-        console.log(`   ⚠ ${gap}, and no release could be resolved to repair it (${getRequestedRelease()}).`);
+        console.log(`   ⚠ ${gap}, and no release could be resolved to repair it (${selector}).`);
         console.log('   Keeping the installed binary; fix connectivity or set LEINDEX_BINARY_VERSION and rerun.');
         return;
       }
@@ -875,14 +1077,23 @@ async function install() {
       console.log(`   ⚠ ${gap}; reinstalling release bundle...`);
     }
 
-    try { fs.unlinkSync(binaryPath); } catch (_) {}
   }
   
   try {
     // On the repair path this is the resolution the guard already fetched;
     // a fresh resolve happens only when the guard never ran.
-    const release = resolved || (await resolveReleaseConfig(platform, arch));
+    const release = resolved ??= await resolveReleaseConfig(platform, arch, selector);
     console.log(`   Resolved version: ${release.version} (${release.isBundle ? 'bundle' : 'legacy binary'})`);
+    if (completeAlternate?.version === release.version) {
+      const artifactUrl = release.isBundle ? release.bundleUrl : release.binaryUrl;
+      if (!isExpectedReleaseAssetUrl(artifactUrl, release.tag, release.assetName)
+          || !isExpectedReleaseAssetUrl(release.checksumUrl, release.tag, 'SHA256SUMS')) {
+        throw new Error('GitHub release metadata does not identify the expected release assets');
+      }
+      // A same-version legacy binary offers no improvement over the complete bundle.
+      logExistingInstallation(completeAlternate, needsDaemon);
+      return;
+    }
 
     if (release.isBundle) {
       await installFromBundle(release);
@@ -891,16 +1102,33 @@ async function install() {
     }
     
   } catch (error) {
-    // Clean up partial downloads
-    const tempBinaryPath = path.join(BIN_DIR, `${binaryName}.download`);
-    if (fs.existsSync(tempBinaryPath)) {
-      fs.unlinkSync(tempBinaryPath);
-    }
-
     if (error.code === 'INTEGRITY') {
       console.error(`\n❌ Installation failed integrity verification: ${error.message}`);
       console.error('\n   Refusing to execute an unverified binary.');
-      process.exit(1);
+      process.exitCode = 1;
+      return;
+    }
+
+    // Defer an implicit update only if metadata was temporarily unavailable.
+    // Once a release resolves, failures fetching or validating its assets still fail.
+    if (completeAlternate && !resolved && error.releaseLookupUnavailable === true) {
+      console.warn(`   ⚠ Could not verify the latest GitHub release: ${error.message}`);
+      console.log(`   Keeping complete LeIndex ${completeAlternate.version}; no update applied.`);
+      return;
+    }
+
+    // Keep a working package intact on replacement failure. Only a fresh
+    // package without its main binary takes the existing Cargo fallback.
+    if (hadBinary || error.code === 'INSTALL_ROLLBACK' || error.code === 'GITHUB_METADATA_SIZE') throw error;
+    // An explicit latest must identify the exact tag before we can use Cargo.
+    // A missing platform asset still leaves a known release tag; a failed lookup does not.
+    const releaseVersion = resolved?.version
+      ?? (error.code === 'RELEASE_ASSET' ? error.releaseVersion : undefined);
+    const selectedVersion = selector === DEFAULT_RELEASE_SELECTOR ? releaseVersion : selector;
+    if (explicitlySelected && selectedVersion !== pkg.version) {
+      const selection = releaseVersion && selector === DEFAULT_RELEASE_SELECTOR
+        ? `${selector} (resolved to ${releaseVersion})` : selector;
+      throw new Error(`Could not install requested release ${selection}; Cargo fallback would install package version ${pkg.version}: ${error.message}`);
     }
 
     console.error(`\n❌ Download failed: ${error.message}`);
@@ -913,43 +1141,38 @@ async function install() {
       // (VAL-CARGO-005). The retired leindex-embed subcrate is gone, so
       // there is no separate worker crate to install — a second
       // `cargo install leindex-embed` would now fail.
-      execSync('cargo install leindex --force --features onnx', { stdio: 'inherit' });
-      console.log('\n   ✓ Installed leindex (single binary, worker mode built in)');
-
-      // Link cargo-installed binaries to our bin directory.
-      try {
-        const cargoHome = process.env.CARGO_HOME || `${require('os').homedir()}/.cargo`;
-        const cargoBin = path.join(cargoHome, 'bin', binaryName);
-        if (fs.existsSync(cargoBin)) {
-          fs.copyFileSync(cargoBin, binaryPath);
-          fs.chmodSync(binaryPath, 0o755);
-          console.log('   ✓ Main binary linked to package directory');
+      await withInstallStaging(async (staging) => {
+        // Cargo may reuse its download cache, but must not replace executables
+        // in the user's normal installation before validation or rollback.
+        const cargoRoot = path.join(staging, 'cargo-root');
+        execFileSync('cargo', ['install', 'leindex', '--version', `=${pkg.version}`, '--root', cargoRoot, '--features', 'onnx'], { stdio: 'inherit' });
+        const cargoBin = path.join(cargoRoot, 'bin');
+        const binary = path.join(staging, binaryName);
+        fs.copyFileSync(path.join(cargoBin, binaryName), binary);
+        if (process.platform !== 'win32') fs.chmodSync(binary, 0o755);
+        const updates = [];
+        const cargoDaemon = path.join(cargoBin, 'leindexd');
+        if (needsDaemon) {
+          if (!fs.existsSync(cargoDaemon)) throw new Error('Exact Cargo install did not provide leindexd');
+          const daemon = path.join(staging, 'leindexd');
+          fs.copyFileSync(cargoDaemon, daemon);
+          fs.chmodSync(daemon, 0o755);
+          if (!hasUsableDaemon(daemon)) throw new Error('Exact Cargo install provided an unusable leindexd');
+          updates.push([daemon, daemonPath]);
         }
-        // The same cargo install also builds `leindexd` (one crate, two
-        // binaries). The daemon is Unix-only, and the shared-daemon
-        // behaviour needs it next to the client, exactly like the bundle
-        // path installs it. The retired worker self-copy (leindex onto
-        // leindex) is gone — worker mode is built into the single binary.
-        if (process.platform !== 'win32') {
-          const cargoDaemon = path.join(cargoHome, 'bin', 'leindexd');
-          if (fs.existsSync(cargoDaemon)) {
-            fs.copyFileSync(cargoDaemon, path.join(BIN_DIR, 'leindexd'));
-            fs.chmodSync(path.join(BIN_DIR, 'leindexd'), 0o755);
-            console.log('   ✓ Daemon binary linked to package directory');
-          } else {
-            console.log('   ⚠ leindexd missing from cargo install; the shared daemon is unavailable (sessions run inline)');
-          }
-        }
-      } catch (linkErr) {
-        console.log('   ⚠ Could not link binary, but cargo install succeeded');
-      }
+        verifyBinaryVersion(binary, pkg.version);
+        updates.push([binary, binaryPath]);
+        publishInstall(staging, updates);
+        console.log('   ✓ Cargo binary linked to the package directory');
+      });
     } catch (cargoError) {
-      console.error('\n❌ Installation failed');
+      if (cargoError.code === 'INSTALL_ROLLBACK') throw cargoError;
+      console.error(`\n❌ Installation failed: ${cargoError.message}`);
       console.error('\n   Please install manually:');
-      console.error('   1. cargo install leindex --force --features onnx');
+      console.error(`   1. cargo install leindex --version =${pkg.version} --force --features onnx`);
       console.error('   2. Or build from source: git clone + cargo build --release');
       console.error('   3. Or wait for GitHub release and reinstall this package');
-      process.exit(1);
+      process.exitCode = 1;
     }
   }
 }
@@ -1052,6 +1275,6 @@ if (require.main === module) {
   }
   install().catch((err) => {
     console.error('❌ Installation error:', err);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
