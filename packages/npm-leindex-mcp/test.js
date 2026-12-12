@@ -437,6 +437,10 @@ function fixturePostinstallIo() {
   const runtime = windows ? 'onnxruntime.dll'
     : platform === 'macos' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
   const asset = `leindex-${version}-${platform}-${bundleArch}${options.legacy ? (windows ? '.exe' : '') : windows ? '.zip' : '.tar.gz'}`;
+  const tag = options.rawTag || `v${version}`;
+  const releasePath = `/scooter-lacroix/LeIndex/releases/download/${tag}/`;
+  const assetPath = releasePath + asset;
+  const checksumsPath = releasePath + 'SHA256SUMS';
   const runtimeMember = options.incomingVersionedOnly ? 'libonnxruntime.so.1.25.0' : runtime;
   const payload = Buffer.from(options.legacy ? `leindex ${version}\n` : 'archive payload');
   const requestLog = path.join(root, 'requests');
@@ -472,28 +476,40 @@ function fixturePostinstallIo() {
     assert(!options.contender, 'blocked contender must not make requests');
     const request = new EventEmitter();
     const route = new URL(url);
-    trace(route.pathname);
+    trace(route.hostname === 'github.com' && route.pathname === assetPath ? '/asset'
+      : route.hostname === 'github.com' && route.pathname === checksumsPath ? '/checksums' : route.pathname);
     setImmediate(() => {
       let body;
       let statusCode = 200;
       const selector = options.pin ? `tags/v${options.otherPin || version}` : 'latest';
       if (route.hostname === 'api.github.com' && route.pathname.endsWith(`/releases/${selector}`)) {
         if (options.concurrent) assertConcurrentRejected();
-        if (options.offline) {
-          request.emit('error', new Error('fixture lookup failure'));
+        if (options.offline || options.lookupErrorCode) {
+          const error = new Error('fixture lookup failure');
+          if (options.lookupErrorCode) error.code = options.lookupErrorCode;
+          request.emit('error', error);
           return;
         }
-        body = JSON.stringify({
-          tag_name: `v${version}`,
+        statusCode = options.lookupStatus || 200;
+        body = options.lookupBody ?? (options.invalidMetadata ? '{' : JSON.stringify({
+          tag_name: tag,
           assets: [
-            ...(!options.missingAsset ? [{ name: asset, browser_download_url: 'https://fixture.invalid/asset' }] : []),
-            { name: 'SHA256SUMS', browser_download_url: 'https://fixture.invalid/checksums' },
+            ...(!options.missingAsset ? [{
+              name: asset,
+              browser_download_url: options.badAssetUrl ? 'https://fixture.invalid/asset' : 'https://github.com'
+                + (options.unprefixedAssetTag ? assetPath.replace(`/${tag}/`, `/${version}/`) : assetPath),
+            }] : []),
+            ...(!options.missingChecksums ? [{
+              name: 'SHA256SUMS',
+              browser_download_url: 'https://github.com'
+                + (options.unprefixedChecksumTag ? checksumsPath.replace(`/${tag}/`, `/${version}/`) : checksumsPath),
+            }] : []),
           ],
-        });
-      } else if (route.hostname === 'fixture.invalid' && route.pathname === '/asset') {
+        }));
+      } else if (route.hostname === 'github.com' && route.pathname === assetPath) {
         statusCode = options.transportFailure ? 503 : 200;
         body = payload;
-      } else if (route.hostname === 'fixture.invalid' && route.pathname === '/checksums') {
+      } else if (route.hostname === 'github.com' && route.pathname === checksumsPath) {
         const digest = options.badChecksum ? '0'.repeat(64)
           : crypto.createHash('sha256').update(payload).digest('hex');
         body = `${digest}  ${asset}\n`;
@@ -501,14 +517,15 @@ function fixturePostinstallIo() {
         request.emit('error', new Error('unexpected fixture URL: ' + url));
         return;
       }
-      const response = options.interrupted && route.pathname === '/asset'
+      const response = options.interrupted && route.pathname === assetPath
         ? Readable.from((async function* () {
           yield payload.subarray(0, 4);
           throw new Error('fixture interrupted download');
         })())
         : Readable.from([body]);
       response.statusCode = statusCode;
-      response.headers = { 'content-length': Buffer.byteLength(body) };
+      response.headers = { 'content-length': Buffer.byteLength(body),
+        ...(route.hostname === 'api.github.com' ? options.lookupHeaders : undefined) }
       receive(response);
     });
     return request;
@@ -654,6 +671,12 @@ function runPostinstallFixture(options) {
     delete env.LEINDEX_BINARY_VERSION;
     if (options.pin) env.LEINDEX_BINARY_VERSION = (options.prefixedPin ? 'v' : '') + (options.otherPin || version);
     if (options.explicitLatest) env.LEINDEX_BINARY_CHANNEL = 'latest';
+    const liveIdentity = () => [binary, daemon, runtime].filter((file) => fs.existsSync(path.join(root, file)))
+      .map((file) => {
+        const stat = fs.lstatSync(path.join(root, file), { bigint: true });
+        return [file, stat.ino, stat.mode, stat.mtimeNs, stat.ctimeNs];
+      });
+    const retainedIdentity = options.reuseLatestBundle || options.retainUnavailableLatest ? liveIdentity() : null;
     const child = spawnSync(process.execPath, ['-r', preload, entry], {
       env, encoding: 'utf8', timeout: 8000,
     });
@@ -663,9 +686,15 @@ function runPostinstallFixture(options) {
     const events = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
     const releaseRequests = events.filter((event) => event.includes('/releases/'));
     assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : 1, child.stdout + child.stderr);
-    if (options.reuseLatestBundle) {
+    if (retainedIdentity) {
+      assert.deepStrictEqual(liveIdentity(), retainedIdentity);
       assert.deepStrictEqual(events, ['/version:live', '/repos/scooter-lacroix/LeIndex/releases/latest']);
-      assert.match(child.stdout, /LeIndex already installed/);
+      if (options.retainUnavailableLatest) {
+        assert.match(child.stderr, /Could not verify the latest GitHub release/);
+        assert(child.stdout.includes(`Keeping complete LeIndex ${options.existingVersion}; no update applied.`));
+      } else {
+        assert.match(child.stdout, /LeIndex already installed/);
+      }
     }
     assert.strictEqual(events.includes('/cargo'), Boolean(options.freshCargo));
     assert.strictEqual(fs.readFileSync(existingCargoBinary, 'utf8'), 'user-owned Cargo install');
@@ -769,6 +798,11 @@ function runPostinstallFixture(options) {
 }
 
 console.log('Test 8: Offline ordinary postinstall and rollback');
+const secondaryLimitDiagnostic = 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.';
+const secondaryLimitBody = JSON.stringify({
+  message: secondaryLimitDiagnostic,
+  documentation_url: 'https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit',
+});
 const postinstallFixtures = [
   { fresh: true, replaced: true },
   { replaced: true },
@@ -789,7 +823,34 @@ const postinstallFixtures = [
   { current: true, daemonEmpty: true, replaced: true },
   { existingVersion: '2.2.0', releaseVersion: '2.2.0', daemonDirectory: true, replaced: true },
   { existingVersion: '2.2.0', releaseVersion: '2.2.0', explicitLatest: true, daemonDirectory: true, replaced: true },
-  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', lookupErrorCode: 'ENETUNREACH', retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 429, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'x-ratelimit-remaining': '0' }, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'retry-after': '10' }, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'x-ratelimit-remaining': '47' },
+    lookupBody: secondaryLimitBody, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitBody, explicitLatest: true, fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitDiagnostic, fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitBody.slice(0, -1), fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 403,
+    lookupBody: JSON.stringify({ message: 'Resource not accessible. Contact support if you suspect a secondary rate limit.' }), fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 503, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 404, fail: true },
+  { existingVersion: '2.2.0', lookupErrorCode: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', fail: true },
+  { existingVersion: '2.2.0', invalidMetadata: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, missingChecksums: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, badAssetUrl: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, unprefixedAssetTag: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', unprefixedChecksumTag: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', rawTag: '2.2.0', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', missingAsset: true, fail: true },
+  { existingVersion: '2.2.0', lookupErrorCode: 'ENETUNREACH', noDaemon: true, fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 429, explicitLatest: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.3.0', lookupStatus: 503, pin: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.3.0', legacy: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.3.0', transportFailure: true, fail: true },
   { existingVersion: '2.1.0', releaseVersion: '2.1.0', pin: true, prefixedPin: true, fast: true },
   { current: true, releaseVersion: '2.1.0', pin: true, replaced: true },
   { current: true, releaseVersion: '2.3.0', explicitLatest: true, replaced: true },

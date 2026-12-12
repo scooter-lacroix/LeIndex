@@ -319,6 +319,34 @@ async function downloadFile(url, dest) {
   process.stdout.write('\n');
 }
 
+function isReleaseTransportUnavailable(code) {
+  switch (code) {
+    case 'EAI_AGAIN':
+    case 'ENOTFOUND':
+    case 'ECONNABORTED':
+    case 'ECONNREFUSED':
+    case 'ECONNRESET':
+    case 'EHOSTUNREACH':
+    case 'ENETDOWN':
+    case 'ENETUNREACH':
+    case 'ETIMEDOUT':
+    case 'ERR_STREAM_PREMATURE_CLOSE':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isGitHubSecondaryRateLimit(body) {
+  try {
+    const message = JSON.parse(body)?.message;
+    return message === 'You have exceeded a secondary rate limit.'
+      || message === 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.';
+  } catch (_) {
+    return false;
+  }
+}
+
 async function fetchJson(url) {
   const options = {
     headers: {
@@ -326,7 +354,13 @@ async function fetchJson(url) {
       'Accept': 'application/vnd.github+json'
     }
   };
-  const response = await requestResponse(url, options);
+  let response;
+  try {
+    response = await requestResponse(url, options);
+  } catch (error) {
+    if (isReleaseTransportUnavailable(error.code)) error.releaseLookupUnavailable = true;
+    throw error;
+  }
   let body = '';
 
   return new Promise((resolve, reject) => {
@@ -336,8 +370,14 @@ async function fetchJson(url) {
 
     response.on('end', () => {
       if (response.statusCode !== 200) {
-        const error = new Error(`GitHub API request failed: HTTP ${response.statusCode}`);
+        const status = response.statusCode;
+        const error = new Error(`GitHub API request failed: HTTP ${status}`);
         error.code = 'GITHUB_API';
+        error.statusCode = status;
+        const exhausted = response.headers['x-ratelimit-remaining'] === '0';
+        const retryAfter = /^\d+$/.test(response.headers['retry-after'] ?? '');
+        error.releaseLookupUnavailable = status === 429 || (status >= 500 && status < 600)
+          || (status === 403 && (exhausted || retryAfter || isGitHubSecondaryRateLimit(body)));
         reject(error);
         return;
       }
@@ -351,6 +391,9 @@ async function fetchJson(url) {
     });
 
     response.on('error', (error) => {
+      if (response.statusCode === 200 && isReleaseTransportUnavailable(error.code)) {
+        error.releaseLookupUnavailable = true;
+      }
       error.code = 'GITHUB_API';
       reject(error);
     });
@@ -416,7 +459,7 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
   try {
     release = await fetchJson(endpoint);
   } catch (error) {
-    if (error.code === 'GITHUB_API' && /HTTP 404/.test(error.message)) {
+    if (error.code === 'GITHUB_API' && error.statusCode === 404) {
       const notFoundError = new Error(
         requestedRelease === 'latest'
           ? 'No GitHub release is published yet for the latest channel'
@@ -429,7 +472,8 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
     throw error;
   }
 
-  const version = parseReleaseVersion(release.tag_name);
+  const tag = release.tag_name;
+  const version = parseReleaseVersion(tag);
   if (requestedRelease !== DEFAULT_RELEASE_SELECTOR && version !== requestedRelease) {
     throw new Error(`GitHub returned release ${version}, expected ${requestedRelease}`);
   }
@@ -450,6 +494,7 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
       selector: requestedRelease,
       source: requestedRelease === 'latest' ? 'github-latest' : 'github-versioned',
       version,
+      tag,
       assetName: bundleAssetName,
       bundleUrl: bundleAsset.browser_download_url,
       checksumUrl: checksumAsset.browser_download_url,
@@ -472,11 +517,25 @@ async function resolveReleaseConfig(platform, arch, requestedRelease = getReques
     selector: requestedRelease,
     source: requestedRelease === 'latest' ? 'github-latest' : 'github-versioned',
     version,
+    tag,
     assetName: legacyAssetName,
     binaryUrl: legacyAsset.browser_download_url,
     checksumUrl: checksumAsset.browser_download_url,
     isBundle: false
   };
+}
+
+function isExpectedReleaseAssetUrl(raw, tag, assetName) {
+  try {
+    const url = new URL(raw);
+    const parts = url.pathname.split('/').map(decodeURIComponent);
+    return url.origin === 'https://github.com' && !url.username && !url.password
+      && parts.length === 7 && parts[1].toLowerCase() === 'scooter-lacroix'
+      && parts[2].toLowerCase() === 'leindex' && parts[3] === 'releases' && parts[4] === 'download'
+      && parts[5] === tag && parts[6] === assetName;
+  } catch (_) {
+    return false;
+  }
 }
 
 function parseExpectedChecksum(checksumText, assetName) {
@@ -926,7 +985,13 @@ async function installLocked() {
     // a fresh resolve happens only when the guard never ran.
     const release = resolved ??= await resolveReleaseConfig(platform, arch, selector);
     console.log(`   Resolved version: ${release.version} (${release.isBundle ? 'bundle' : 'legacy binary'})`);
-    if (release.isBundle && completeAlternate?.version === release.version) {
+    if (completeAlternate?.version === release.version) {
+      const artifactUrl = release.isBundle ? release.bundleUrl : release.binaryUrl;
+      if (!isExpectedReleaseAssetUrl(artifactUrl, release.tag, release.assetName)
+          || !isExpectedReleaseAssetUrl(release.checksumUrl, release.tag, 'SHA256SUMS')) {
+        throw new Error('GitHub release metadata does not identify the expected release assets');
+      }
+      // A same-version legacy binary offers no improvement over the complete bundle.
       logExistingInstallation(completeAlternate, needsDaemon);
       return;
     }
@@ -942,6 +1007,14 @@ async function installLocked() {
       console.error(`\n❌ Installation failed integrity verification: ${error.message}`);
       console.error('\n   Refusing to execute an unverified binary.');
       process.exitCode = 1;
+      return;
+    }
+
+    // Defer an implicit update only if metadata was temporarily unavailable.
+    // Once a release resolves, failures fetching or validating its assets still fail.
+    if (completeAlternate && !resolved && error.releaseLookupUnavailable === true) {
+      console.warn(`   ⚠ Could not verify the latest GitHub release: ${error.message}`);
+      console.log(`   Keeping complete LeIndex ${completeAlternate.version}; no update applied.`);
       return;
     }
 
