@@ -116,6 +116,10 @@ impl FileFilter {
         self.include.is_empty() && self.exclude.is_empty() && self.scope.is_none()
     }
 
+    pub(super) fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
     /// Is `rel` (forward slashes) admitted?
     pub fn allows(&self, rel: &str) -> bool {
         if let Some(scope) = &self.scope {

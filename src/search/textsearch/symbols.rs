@@ -5,7 +5,7 @@
 //! conversion reads the live file under the same containment rules the
 //! scanner enforces for index-seeded paths.
 
-use super::engine::{Compiled, MAX_SCAN_FILE_BYTES, RootSpec, dirty_files, path_stays_inside};
+use super::engine::{Compiled, MAX_SCAN_FILE_BYTES, RootSpec, identity_changed, path_stays_inside};
 
 /// A symbol whose *name* matched.
 #[derive(Debug, Clone)]
@@ -42,9 +42,6 @@ pub fn search_symbols(
     let mut hits: Vec<SymbolHit> = Vec::new();
     for (root_id, spec) in roots.iter().enumerate() {
         let Some(index) = &spec.index else { continue };
-        let dirty_list = dirty_files(&spec.root, index);
-        let dirty: std::collections::HashSet<&str> =
-            dirty_list.iter().map(String::as_str).collect();
         for id in index.file_ids() {
             let Some(meta) = index.file(id) else { continue };
             if !spec.filter.allows(meta.path) {
@@ -72,7 +69,7 @@ pub fn search_symbols(
                     kind,
                     line: start,
                     end_line: end,
-                    stale: dirty.contains(meta.path),
+                    stale: false,
                     rank,
                 });
             }
@@ -103,27 +100,32 @@ fn convert_window_lines(roots: &[RootSpec], window: &mut [SymbolHit]) {
         .iter()
         .map(|s| std::fs::canonicalize(&s.root).ok())
         .collect();
-    let mut memo: Option<(usize, String, std::sync::Arc<[u8]>)> = None;
+    let mut memo = None::<(usize, String, Option<Vec<u8>>, bool)>;
     for hit in window.iter_mut() {
         let memo_hit = memo
             .as_ref()
-            .is_some_and(|(root, rel, _)| *root == hit.root && rel == &hit.rel);
-        let data: Option<std::sync::Arc<[u8]>> = if memo_hit {
-            memo.as_ref()
-                .map(|(_, _, data)| std::sync::Arc::clone(data))
-        } else {
-            let path = roots[hit.root].root.join(&hit.rel);
-            let data = path_stays_inside(&path, roots_canonical[hit.root].as_deref())
+            .is_some_and(|(root, rel, _, _)| *root == hit.root && rel == &hit.rel);
+        if !memo_hit {
+            let spec = &roots[hit.root];
+            let path = spec.root.join(&hit.rel);
+            let metadata = path_stays_inside(&path, roots_canonical[hit.root].as_deref())
                 .then(|| std::fs::metadata(&path).ok())
                 .flatten()
-                .filter(|meta| meta.is_file() && meta.len() <= MAX_SCAN_FILE_BYTES)
-                .and_then(|_| std::fs::read(&path).ok())
-                .map(Into::into);
-            memo = data
-                .as_ref()
-                .map(|data| (hit.root, hit.rel.clone(), std::sync::Arc::clone(data)));
-            data
+                .filter(std::fs::Metadata::is_file);
+            let stale = metadata.as_ref().is_some_and(|meta| {
+                spec.index
+                    .as_ref()
+                    .is_some_and(|index| identity_changed(index, &hit.rel, &path, meta))
+            });
+            let data = metadata
+                .filter(|meta| meta.len() <= MAX_SCAN_FILE_BYTES)
+                .and_then(|_| std::fs::read(&path).ok());
+            memo = Some((hit.root, hit.rel.clone(), data, stale));
+        }
+        let Some((_, _, data, stale)) = &memo else {
+            continue;
         };
+        hit.stale = *stale;
         if let Some(data) = data {
             let (start, end) = (hit.line as usize, hit.end_line as usize);
             let line_of = |at: usize| {

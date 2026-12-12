@@ -1019,7 +1019,7 @@ async fn test_find_uses_and_refreshes_the_index_when_the_project_is_indexed() {
     std::fs::create_dir_all(dir.path().join(".leindex")).unwrap(); // marks the project as indexed
     let first = run(dir.path(), json!({"pattern": "parse_config"})).await;
     assert_eq!(first["roots"][0]["indexed"], true);
-    assert!(dir.path().join(".leindex/textindex/index.bin").is_file());
+    assert!(crate::cli::textindex::index_path(&dir.path().join(".leindex")).is_file());
 
     // An external write is visible on the next request, without a TTL wait.
     std::fs::write(

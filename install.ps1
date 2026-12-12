@@ -1,6 +1,6 @@
 #############################################
 # LeIndex Windows Installer
-# Version: 2.2.0
+# Version: 2.2.1
 # Platform: Windows PowerShell
 #
 # Installer:
@@ -21,10 +21,10 @@ $ProgressPreference = "SilentlyContinue"
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
-$ScriptVersion = "2.2.0"
+$ScriptVersion = "2.2.1"
 $ProjectName = "LeIndex"
 $ProjectSlug = "leindex"
-$ExpectedVersion = "2.2.0"
+$ExpectedVersion = "2.2.1"
 $MinRustMajor = 1
 $MinRustMinor = 89
 $RepoUrl = "https://github.com/scooter-lacroix/LeIndex"

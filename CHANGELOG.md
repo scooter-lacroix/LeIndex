@@ -2,6 +2,36 @@
 
 All notable changes to the LeIndex project are documented in this file.
 
+## [2.2.1] - 2026-12-01 - Live search and Git status repairs
+
+- Keep edits, additions, and renames visible in warm exact search. Scope file
+  inventory before metadata reads, reuse request-local freshness checks, and
+  avoid a second full inventory walk after a symbol miss.
+- Get live Git status without opening a project index for clean worktrees or
+  worktrees with only untracked changes. Tracked changes still receive
+  graph-only symbol enrichment when an index is available.
+- Check that the clean-status benchmark really uses a clean worktree and that
+  timed calls succeed; introduce real edits after indexing for the search cases.
+  The latency, hydration, and memory limits are unchanged.
+
+### Text-search index upgrade on Unix
+
+Unix (including WSL) rebuilds its derived text-search index as version 5 at
+`textindex/index-unix.bin`, relative to the project's storage directory. The
+new index records both seconds and nanoseconds of file change time. A normal
+indexing run or a search that needs the index can build it. This format change
+does not migrate the project's graph or other indexes.
+
+Windows keeps version 4 at `textindex/index.bin`. Updated Unix and Windows
+do not overwrite each other's text indexes in shared project storage. Version
+4 does not identify which OS wrote the file. It may still take up disk space;
+the upgrade does not delete it.
+
+The Unix rebuild needs permission to create a private staging directory under
+`textindex`. Until the new index is available, text searches use live file
+scans, and symbol-definition searches cannot return indexed definitions from
+that root.
+
 ## [2.2.0] - 2026-11-27 - PR #117 review remediation: the five routers, finished
 
 96 commits since `v2.1.5`, spanning eight feature lanes merged into the router
