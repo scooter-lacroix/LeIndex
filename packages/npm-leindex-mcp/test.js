@@ -445,6 +445,47 @@ function fixturePostinstallIo() {
   const payload = Buffer.from(options.legacy ? `leindex ${version}\n` : 'archive payload');
   const requestLog = path.join(root, 'requests');
   const trace = (event) => fs.appendFileSync(requestLog, event + '\n');
+  const utf8Probe = 'café 霧 🚀';
+  const maxMetadataBytes = 8 * 1024 * 1024;
+  if (options.splitMetadataUtf8) {
+    const parse = JSON.parse;
+    JSON.parse = (...args) => {
+      const result = parse(...args);
+      if (typeof result?.metadataUtf8Probe === 'string') {
+        assert.strictEqual(result.metadataUtf8Probe, utf8Probe);
+        trace('metadata:verified-utf8');
+      }
+      return result;
+    };
+  }
+
+  function* metadataChunks(body) {
+    if (options.splitMetadataUtf8) {
+      const value = Buffer.from(JSON.stringify({ ...JSON.parse(body), metadataUtf8Probe: utf8Probe }));
+      // Separate all bytes of the four-byte character by response chunk.
+      const index = value.indexOf(Buffer.from('🚀'));
+      assert(index >= 0);
+      yield value.subarray(0, index + 1);
+      yield value.subarray(index + 1, index + 2);
+      yield value.subarray(index + 2, index + 3);
+      yield value.subarray(index + 3);
+    } else if (options.metadataBodySize) {
+      const prefix = Buffer.from(body.slice(0, -1) + ',"padding":"');
+      const suffix = Buffer.from('"}');
+      let left = maxMetadataBytes + (options.metadataBodySize === 'over' ? 1 : 0) - prefix.length - suffix.length;
+      const block = Buffer.from('é'.repeat(16 * 1024));
+      yield prefix;
+      while (left >= block.length) {
+        yield block;
+        left -= block.length;
+      }
+      yield block.subarray(0, left - left % 2);
+      if (left % 2) yield Buffer.from(' ');
+      yield suffix;
+    } else {
+      yield body;
+    }
+  }
 
   let deadline;
   const deadlineMode = options.metadataDeadline;
@@ -512,7 +553,8 @@ function fixturePostinstallIo() {
     const response = finished ? Readable.from([unauthorized ? '{"message":"Resource not accessible"}' : body])
       : new Readable({ read() {} });
     response.statusCode = options.lookupStatus || (unauthorized ? 403 : 200);
-    response.headers = {};
+    response.headers = options.declaredMetadataSize === 'over'
+      ? { 'content-length': String(maxMetadataBytes + 1) } : {};
     const noHeaders = deadlineMode === 'headers' || deadlineMode === 'redirect';
     response.once('close', () => setImmediate(() => {
       for (const name of ['data', 'end', 'close', 'error']) {
@@ -521,9 +563,9 @@ function fixturePostinstallIo() {
       if (!finished) assert(response.destroyed, 'timed out response must actually be destroyed');
       trace('deadline:response-closed');
     }));
-    const truncated = deadlineMode === 'truncated-error';
+    const truncated = ['truncated-error', 'declared-over-eof'].includes(deadlineMode);
     if (finished) response.once('end', () => request.emit('close'));
-    if (truncated) response.once('close', () => request.emit('close'));
+    if (truncated || options.declaredMetadataSize === 'over') response.once('close', () => request.emit('close'));
     if (noHeaders) {
       expire();
       // Even a response handed to an expired callback must be disposed, not parsed.
@@ -532,7 +574,9 @@ function fixturePostinstallIo() {
       receive(response);
       if (!finished) {
         response.push(Buffer.from(options.lookupBody || '{"tag_name":'));
-        setImmediate(truncated ? () => response.destroy() : expire);
+        setImmediate(truncated ? () => response.destroy() : () => {
+          if (!response.destroyed) expire();
+        });
       }
     }
   }
@@ -617,10 +661,15 @@ function fixturePostinstallIo() {
           yield payload.subarray(0, 4);
           throw new Error('fixture interrupted download');
         })())
-        : Readable.from([body]);
+        : Readable.from(route.hostname === 'api.github.com' ? metadataChunks(body) : [body]);
       response.statusCode = statusCode;
-      response.headers = { 'content-length': Buffer.byteLength(body),
-        ...(route.hostname === 'api.github.com' ? options.lookupHeaders : undefined) }
+      response.headers = {
+        ...(route.hostname === 'api.github.com' && (options.metadataBodySize || options.splitMetadataUtf8)
+          ? {} : { 'content-length': Buffer.byteLength(body) }),
+        ...(options.declaredMetadataSize === 'at' && route.hostname === 'api.github.com'
+          ? { 'content-length': String(maxMetadataBytes) } : {}),
+        ...(route.hostname === 'api.github.com' ? options.lookupHeaders : undefined),
+      };
       receive(response);
     });
     return request;
@@ -771,7 +820,7 @@ function runPostinstallFixture(options) {
         const stat = fs.lstatSync(path.join(root, file), { bigint: true });
         return [file, stat.ino, stat.mode, stat.mtimeNs, stat.ctimeNs];
       });
-    const retainedIdentity = options.reuseLatestBundle || options.retainUnavailableLatest || options.metadataDeadline
+    const retainedIdentity = options.reuseLatestBundle || options.retainUnavailableLatest || options.metadataDeadline || options.metadataBodySize
       ? liveIdentity() : null;
     const child = spawnSync(process.execPath, ['-r', preload, entry], {
       env, encoding: 'utf8', timeout: 8000,
@@ -780,7 +829,15 @@ function runPostinstallFixture(options) {
     assert.strictEqual(child.status, options.fail ? 1 : 0, child.stdout + child.stderr);
     const logPath = path.join(root, 'requests');
     const trace = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
-    const events = trace.filter((event) => !event.startsWith('deadline:'));
+    const events = trace.filter((event) => !event.startsWith('deadline:') && !event.startsWith('metadata:'));
+    if (options.splitMetadataUtf8) {
+      assert.strictEqual(trace.filter((event) => event === 'metadata:verified-utf8').length, 1);
+    }
+    if (options.metadataBodySize === 'over' || options.declaredMetadataSize === 'over') {
+      assert.match(child.stderr, /GitHub release metadata .* exceeds the 8 MiB response limit/);
+      assert.doesNotMatch(child.stdout, /no update applied/);
+      assert(!events.includes('/asset') && !events.includes('/checksums') && !events.includes('/cargo'));
+    }
     const releaseRequests = events.filter((event) => event.includes('/releases/'));
     const lookupCount = { redirect: 2, 'redirect-success': 3, 'redirect-unauthorized': 3, 'redirect-limit': 6 };
     const lookups = lookupCount[options.metadataDeadline] || 1;
@@ -937,6 +994,8 @@ const secondaryLimitBody = JSON.stringify({
   message: secondaryLimitDiagnostic,
   documentation_url: 'https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit',
 });
+const supportRequestId = 'A0B1:1234:DEADBEEF:01234567:89ABCDEF';
+const supportNotice = `${secondaryLimitDiagnostic} If you reach out to GitHub Support for help, please include the request ID`;
 const postinstallFixtures = [
   { fresh: true, replaced: true },
   { replaced: true },
@@ -964,6 +1023,12 @@ const postinstallFixtures = [
   { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'retry-after': '10' }, retainUnavailableLatest: true },
   { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'x-ratelimit-remaining': '47' },
     lookupBody: secondaryLimitBody, retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403, lookupHeaders: { 'x-ratelimit-remaining': '47' },
+    lookupBody: JSON.stringify({ message: `${supportNotice} ${supportRequestId}.` }), retainUnavailableLatest: true },
+  { existingVersion: '2.2.0', lookupStatus: 403,
+    lookupBody: JSON.stringify({ message: `${supportNotice} contact-admin-now.` }), fail: true },
+  { existingVersion: '2.2.0', lookupStatus: 403,
+    lookupBody: JSON.stringify({ message: `${secondaryLimitDiagnostic} Ask your administrator for access.` }), fail: true },
   { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitBody, explicitLatest: true, fail: true },
   { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitDiagnostic, fail: true },
   { existingVersion: '2.2.0', lookupStatus: 403, lookupBody: secondaryLimitBody.slice(0, -1), fail: true },
@@ -983,6 +1048,15 @@ const postinstallFixtures = [
   { existingVersion: '2.2.0', metadataDeadline: 'truncated-error', lookupStatus: 404, fail: true },
   { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataDeadline: 'body', explicitLatest: true, fail: true },
   { existingVersion: '2.2.0', metadataDeadline: 'unauthorized', fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', splitMetadataUtf8: true, reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataBodySize: 'at', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataBodySize: 'at', declaredMetadataSize: 'at', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'declared-over-stall', declaredMetadataSize: 'over', fail: true },
+  { existingVersion: '2.2.0', metadataDeadline: 'declared-over-eof', declaredMetadataSize: 'over', lookupStatus: 429, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', metadataBodySize: 'over', fail: true },
+  { existingVersion: '2.2.0', metadataBodySize: 'over', lookupStatus: 429, fail: true },
+  { current: true, noDaemon: true, metadataBodySize: 'over', fail: true },
+  { fresh: true, metadataBodySize: 'over', fail: true },
   { existingVersion: '2.2.0', lookupStatus: 503, retainUnavailableLatest: true },
   { existingVersion: '2.2.0', lookupStatus: 403, fail: true },
   { existingVersion: '2.2.0', lookupStatus: 404, fail: true },

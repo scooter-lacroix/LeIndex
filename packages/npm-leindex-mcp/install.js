@@ -14,6 +14,7 @@ const https = require('https');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const { pipeline } = require('stream/promises');
+const { StringDecoder } = require('string_decoder');
 const pkg = require('./package.json');
 
 const BIN_DIR = path.join(__dirname, 'bin');
@@ -26,6 +27,9 @@ const GITHUB_API_BASE = 'https://api.github.com/repos/scooter-lacroix/LeIndex';
 const DEFAULT_RELEASE_SELECTOR = 'latest';
 const MAX_REDIRECTS = 5;
 const RELEASE_LOOKUP_TIMEOUT_MS = 30_000;
+// Only release API JSON, not downloads. This leaves room for GitHub's
+// 1,000 release assets and is far above this repository's release metadata.
+const MAX_RELEASE_METADATA_BYTES = 8 * 1024 * 1024;
 
 /**
  * The unversioned ONNX Runtime shared library name on the current platform.
@@ -281,6 +285,10 @@ function requestResponse(url, options = {}, redirectCount = 0) {
   return new Promise((resolve, reject) => {
     const request = https.get(url, options, (response) => {
       if (options.signal?.aborted) {
+        const error = new Error('GitHub release metadata request was aborted');
+        error.name = 'AbortError';
+        error.code = 'ABORT_ERR';
+        reject(error);
         response.destroy();
         return;
       }
@@ -350,8 +358,13 @@ function isReleaseTransportUnavailable(code) {
 function isGitHubSecondaryRateLimit(body) {
   try {
     const message = JSON.parse(body)?.message;
-    return message === 'You have exceeded a secondary rate limit.'
-      || message === 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.';
+    const notice = 'You have exceeded a secondary rate limit.';
+    const retryNotice = `${notice} Please wait a few minutes before you try again.`;
+    if (message === notice || message === retryNotice) return true;
+    // GitHub REST may append a support request ID. Do not match arbitrary suffixes.
+    return typeof message === 'string' && message.startsWith(`${retryNotice} `)
+      && /^If you reach out to GitHub Support for help, please include the request ID (?:[0-9A-F]+:){3,4}[0-9A-F]+\.$/
+        .test(message.slice(retryNotice.length + 1));
   } catch (_) {
     return false;
   }
@@ -369,17 +382,41 @@ function githubApiFailure(response, body = '') {
   return error;
 }
 
+function releaseMetadataSizeFailure(response) {
+  const maxMiB = MAX_RELEASE_METADATA_BYTES / (1024 * 1024);
+  const error = new Error(`GitHub release metadata (HTTP ${response.statusCode}) exceeds the ${maxMiB} MiB response limit`);
+  error.code = 'GITHUB_METADATA_SIZE';
+  return error;
+}
+
 function readReleaseResponse(response) {
+  const declared = response.headers['content-length'];
+  if (typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > MAX_RELEASE_METADATA_BYTES) {
+    response.destroy();
+    throw releaseMetadataSizeFailure(response);
+  }
+
   return new Promise((resolve, reject) => {
+    const decoder = new StringDecoder('utf8');
     let body = '';
+    let size = 0;
     const cleanup = () => {
       response.off('data', onData);
       response.off('end', onEnd);
       response.off('error', onError);
       response.off('close', onClose);
     };
-    const onData = (chunk) => { body += chunk.toString(); };
-    const onEnd = () => { cleanup(); resolve(body); };
+    const onData = (chunk) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > MAX_RELEASE_METADATA_BYTES) {
+        onError(releaseMetadataSizeFailure(response));
+        response.destroy();
+        return;
+      }
+      body += decoder.write(bytes);
+    };
+    const onEnd = () => { cleanup(); resolve(body + decoder.end()); };
     const onError = (error) => { cleanup(); reject(error); };
     const onClose = () => {
       const error = new Error('GitHub release metadata response closed before it finished');
@@ -435,6 +472,7 @@ async function fetchJson(url) {
     try {
       body = await readReleaseResponse(response);
     } catch (error) {
+      if (error.code === 'GITHUB_METADATA_SIZE') throw error;
       // Headers remain authoritative; an incomplete body cannot add a diagnostic.
       if (response.statusCode && response.statusCode !== 200) throw githubApiFailure(response);
       if (response.statusCode === 200 && isReleaseTransportUnavailable(error.code)) {
@@ -1013,7 +1051,8 @@ async function installLocked() {
         : 'Daemon binary (leindexd) missing or not executable';
       try {
         resolved ??= await resolveReleaseConfig(platform, arch, selector);
-      } catch (_) {
+      } catch (error) {
+        if (error.code === 'GITHUB_METADATA_SIZE') throw error;
         resolveFailed = true;
       }
 
@@ -1080,7 +1119,7 @@ async function installLocked() {
 
     // Keep a working package intact on replacement failure. Only a fresh
     // package without its main binary takes the existing Cargo fallback.
-    if (hadBinary || error.code === 'INSTALL_ROLLBACK') throw error;
+    if (hadBinary || error.code === 'INSTALL_ROLLBACK' || error.code === 'GITHUB_METADATA_SIZE') throw error;
     // An explicit latest must identify the exact tag before we can use Cargo.
     // A missing platform asset still leaves a known release tag; a failed lookup does not.
     const releaseVersion = resolved?.version
