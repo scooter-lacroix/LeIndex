@@ -1151,8 +1151,7 @@ mod tests {
                 bytes[8..12].copy_from_slice(&rejected.to_le_bytes());
                 std::fs::write(&path, &bytes).unwrap();
                 let error = TextIndex::open_for_format(&path, format)
-                    .err()
-                    .expect("foreign and unknown versions are unreadable");
+                    .expect_err("foreign and unknown versions are unreadable");
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
                 assert!(error.to_string().contains("unsupported version"));
             }
