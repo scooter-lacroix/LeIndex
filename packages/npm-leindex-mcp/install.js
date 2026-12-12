@@ -69,13 +69,19 @@ function isOrtBundleLibraryName(name) {
 }
 
 function hasBundledOrtRuntime(libDir = LIB_DIR) {
-  try {
-    return fs.readdirSync(libDir).some((file) =>
-      isOrtRuntimeLibraryName(file) && fs.statSync(path.join(libDir, file), { throwIfNoEntry: false })?.isFile()
-    );
-  } catch (_) {
-    return false;
-  }
+  // The launchers look up the canonical name, not a versioned sibling.
+  // stat follows the symlink chain shipped in official Unix bundles.
+  return getOrtLibNames().some((name) => {
+    const candidate = path.join(libDir, name);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile() || stat.size === 0) return false;
+      fs.accessSync(candidate, fs.constants.R_OK);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  });
 }
 
 function bundledAssetsComplete(libDir = LIB_DIR) {
@@ -699,6 +705,7 @@ async function installFromBundle(release) {
       if (!destinationExists(srcDaemon)) throw new Error('Unix release bundle is missing bin/leindexd');
       const daemon = path.join(stageBin, 'leindexd');
       stageExecutable(srcDaemon, daemon, 'daemon binary');
+      if (!hasUsableDaemon(daemon)) throw new Error('Unix release bundle did not provide a usable bin/leindexd');
       updates.push([daemon, path.join(BIN_DIR, 'leindexd')]);
     }
 
@@ -796,6 +803,25 @@ async function install() {
   }
 }
 
+function hasUsableDaemon(daemonPath) {
+  try {
+    const stat = fs.lstatSync(daemonPath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    fs.accessSync(daemonPath, fs.constants.X_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function logExistingInstallation(existing, needsDaemon) {
+  console.log(`   ✓ LeIndex already installed: ${existing.output}`);
+  console.log('   ✓ Bundled ORT runtime assets present');
+  if (needsDaemon) console.log('   ✓ Daemon binary present');
+  console.log('\n📦 Installation complete!');
+  console.log('   Add this package to your MCP configuration to use LeIndex.');
+}
+
 async function installLocked() {
   console.log('🔧 LeIndex MCP Installer');
   console.log(`   Wrapper version: ${pkg.version}`);
@@ -823,6 +849,7 @@ async function installLocked() {
   const needsDaemon = process.platform !== 'win32';
   const hadBinary = destinationExists(binaryPath);
   let resolved = null;
+  let completeAlternate = null;
   if (hadBinary) {
     // Leave the ordinary complete postinstall offline. An explicit latest
     // request, unlike the default fallback, asks to resolve the current tag.
@@ -833,7 +860,7 @@ async function installLocked() {
     const existing = existingBinaryMatchesVersion(binaryPath, expectedVersion);
 
     const hasAssets = bundledAssetsComplete();
-    const hasDaemon = !needsDaemon || fs.existsSync(daemonPath);
+    const hasDaemon = !needsDaemon || hasUsableDaemon(daemonPath);
 
     // Resolution shared between the repair guard below and the install at
     // the bottom: one GitHub round-trip for the repair path, and one
@@ -842,27 +869,29 @@ async function installLocked() {
     // install then resolves for itself, and the fast path pays no resolve.
     let resolveFailed = false;
 
-    if (existing.ok && hasAssets && hasDaemon) {
-      console.log(`   ✓ LeIndex already installed: ${existing.output}`);
-      console.log('   ✓ Bundled ORT runtime assets present');
-      if (needsDaemon) {
-        console.log('   ✓ Daemon binary present');
-      }
-      console.log('\n📦 Installation complete!');
-      console.log('   Add this package to your MCP configuration to use LeIndex.');
+    const complete = hasAssets && hasDaemon;
+    if (existing.ok && complete) {
+      logExistingInstallation(existing, needsDaemon);
       return;
     }
 
     if (!existing.ok) {
-      console.log(
-        `   ⚠ Existing LeIndex binary is stale or unreadable: ${existing.version || existing.output}`
-      );
-      console.log(`   Reinstalling binary for version ${expectedVersion}...`);
+      // A prior default install may have selected GitHub's latest bundle
+      // rather than the wrapper version. Compare with the resolved release
+      // below before replacing a complete installation.
+      if (!explicitlySelected && existing.version && complete) {
+        completeAlternate = existing;
+      } else {
+        console.log(
+          `   ⚠ Existing LeIndex binary is stale or unreadable: ${existing.version || existing.output}`
+        );
+        console.log(`   Reinstalling binary for version ${expectedVersion}...`);
+      }
     } else {
       // A legacy release cannot restore a missing daemon or runtime.
       const gap = !hasAssets
         ? 'Bundled ORT runtime assets missing'
-        : 'Daemon binary (leindexd) missing';
+        : 'Daemon binary (leindexd) missing or not executable';
       try {
         resolved ??= await resolveReleaseConfig(platform, arch, selector);
       } catch (_) {
@@ -897,6 +926,10 @@ async function installLocked() {
     // a fresh resolve happens only when the guard never ran.
     const release = resolved ??= await resolveReleaseConfig(platform, arch, selector);
     console.log(`   Resolved version: ${release.version} (${release.isBundle ? 'bundle' : 'legacy binary'})`);
+    if (release.isBundle && completeAlternate?.version === release.version) {
+      logExistingInstallation(completeAlternate, needsDaemon);
+      return;
+    }
 
     if (release.isBundle) {
       await installFromBundle(release);
@@ -945,7 +978,6 @@ async function installLocked() {
         const binary = path.join(staging, binaryName);
         fs.copyFileSync(path.join(cargoBin, binaryName), binary);
         if (process.platform !== 'win32') fs.chmodSync(binary, 0o755);
-        verifyBinaryVersion(binary, pkg.version);
         const updates = [];
         const cargoDaemon = path.join(cargoBin, 'leindexd');
         if (needsDaemon) {
@@ -953,8 +985,10 @@ async function installLocked() {
           const daemon = path.join(staging, 'leindexd');
           fs.copyFileSync(cargoDaemon, daemon);
           fs.chmodSync(daemon, 0o755);
+          if (!hasUsableDaemon(daemon)) throw new Error('Exact Cargo install provided an unusable leindexd');
           updates.push([daemon, daemonPath]);
         }
+        verifyBinaryVersion(binary, pkg.version);
         updates.push([binary, binaryPath]);
         publishInstall(staging, updates);
         console.log('   ✓ Cargo binary linked to the package directory');

@@ -120,6 +120,8 @@ assert.strictEqual(installer.LIB_DIR, path.join(__dirname, 'lib'), 'install.js L
     const runtimeName = process.platform === 'win32' ? 'onnxruntime.dll'
       : process.platform === 'darwin' ? 'libonnxruntime.dylib'
       : 'libonnxruntime.so';
+    fs.writeFileSync(path.join(libDir, runtimeName), '');
+    assert.strictEqual(installer.hasBundledOrtRuntime(libDir), false, 'zero-byte canonical runtime must not admit reuse');
     fs.writeFileSync(path.join(libDir, runtimeName), 'fake-ort-runtime');
     assert.strictEqual(installer.hasBundledOrtRuntime(libDir), true, 'ORT runtime library should be detected');
     assert.strictEqual(installer.bundledAssetsComplete(libDir), true, 'ORT runtime assets should satisfy installer fast path');
@@ -435,6 +437,7 @@ function fixturePostinstallIo() {
   const runtime = windows ? 'onnxruntime.dll'
     : platform === 'macos' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
   const asset = `leindex-${version}-${platform}-${bundleArch}${options.legacy ? (windows ? '.exe' : '') : windows ? '.zip' : '.tar.gz'}`;
+  const runtimeMember = options.incomingVersionedOnly ? 'libonnxruntime.so.1.25.0' : runtime;
   const payload = Buffer.from(options.legacy ? `leindex ${version}\n` : 'archive payload');
   const requestLog = path.join(root, 'requests');
   const trace = (event) => fs.appendFileSync(requestLog, event + '\n');
@@ -513,7 +516,8 @@ function fixturePostinstallIo() {
 
   cp.execFileSync = (command, args, config) => {
     assert(!options.contender, 'blocked contender must not execute commands');
-    const members = [`fixture/bin/${binary}`, `fixture/lib/${runtime}`];
+    const members = [`fixture/bin/${binary}`];
+    if (!options.missingRuntime) members.push(`fixture/lib/${runtimeMember}`);
     if (!windows && !options.missingDaemon) members.push('fixture/bin/leindexd');
     if ((command === 'tar' && args[0] === 'tzf')
         || (command === 'powershell' && args[2].includes('OpenRead'))) {
@@ -525,10 +529,10 @@ function fixturePostinstallIo() {
       fs.mkdirSync(path.join(bundle, 'bin'), { recursive: true });
       fs.mkdirSync(path.join(bundle, 'lib'));
       fs.writeFileSync(path.join(bundle, 'bin', binary), `leindex ${options.wrongVersion ? '0.0.1' : version}\n`);
-      if (!windows && !options.missingDaemon) fs.writeFileSync(path.join(bundle, 'bin', 'leindexd'), 'new daemon');
-      const runtimePath = path.join(bundle, 'lib', runtime);
+      if (!windows && !options.missingDaemon) fs.writeFileSync(path.join(bundle, 'bin', 'leindexd'), options.emptyBundleDaemon ? '' : 'new daemon');
+      const runtimePath = path.join(bundle, 'lib', runtimeMember);
       if (options.danglingRuntime) fs.symlinkSync(runtime + '.99', runtimePath);
-      else if (!options.missingRuntime) fs.writeFileSync(runtimePath, 'new runtime');
+      else if (!options.missingRuntime) fs.writeFileSync(runtimePath, options.incomingEmptyRuntime ? '' : 'new runtime');
       return Buffer.alloc(0);
     }
     if (command === 'cargo') {
@@ -543,7 +547,7 @@ function fixturePostinstallIo() {
       const cargoBin = path.join(cargoRoot, 'bin');
       fs.mkdirSync(cargoBin, { recursive: true });
       fs.writeFileSync(path.join(cargoBin, binary), `leindex ${options.wrongCargoVersion ? '0.0.1' : version}\n`);
-      if (!windows && !options.noCargoDaemon) fs.writeFileSync(path.join(cargoBin, 'leindexd'), 'cargo daemon');
+      if (!windows && !options.noCargoDaemon) fs.writeFileSync(path.join(cargoBin, 'leindexd'), options.emptyCargoDaemon ? '' : 'cargo daemon');
       return Buffer.alloc(0);
     }
     if (args.length === 1 && args[0] === '--version' && command.startsWith(root + path.sep)) {
@@ -600,8 +604,8 @@ function runPostinstallFixture(options) {
     const before = {
       ...wrappers,
       ...(!options.fresh ? { [binary]: options.existingVersion ? `leindex ${options.existingVersion}\n` : options.current ? `leindex ${pkg.version}\n` : 'leindex 1.0.0\n' } : {}),
-      ...(!windows && !options.fresh && !options.noDaemon ? { [daemon]: 'old daemon' } : {}),
-      ...(!options.fresh && !options.noAssets ? { [runtime]: 'old runtime' } : {}),
+      ...(!windows && (!options.fresh || options.orphanedAssets) && !options.noDaemon ? { [daemon]: 'old daemon' } : {}),
+      ...((!options.fresh || options.orphanedAssets) && !options.noAssets ? { [runtime]: 'old runtime' } : {}),
     };
     const fixturePath = options.aliasPath ? path.join(root, 'fixture-alias') : root;
     if (options.aliasPath) fs.symlinkSync(root, fixturePath, 'dir');
@@ -610,10 +614,30 @@ function runPostinstallFixture(options) {
     fs.copyFileSync(installJsPath, entry);
     fs.copyFileSync(path.join(__dirname, 'package.json'), path.join(root, 'package.json'));
     fs.writeFileSync(preload, `(${fixturePostinstallIo.toString()})();`);
+    const daemonTarget = path.join(root, 'fixture-daemon-target');
     for (const [file, contents] of Object.entries(before)) {
       const dst = path.join(root, file);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.writeFileSync(dst, contents);
+      if (file === daemon && options.daemonDirectory) {
+        fs.mkdirSync(dst);
+      } else if (file === daemon && options.daemonSymlink) {
+        fs.writeFileSync(daemonTarget, contents);
+        fs.chmodSync(daemonTarget, 0o755);
+        fs.symlinkSync(daemonTarget, dst);
+      } else if (file === runtime && (options.ortVersionedOnly || options.ortDanglingAlias || options.ortAliasChain)) {
+        const versioned = options.platform === 'darwin' ? 'libonnxruntime.1.25.0.dylib' : 'libonnxruntime.so.1.25.0';
+        fs.writeFileSync(path.join(path.dirname(dst), versioned), contents);
+        if (options.ortDanglingAlias) fs.symlinkSync('missing-runtime', dst);
+        if (options.ortAliasChain) {
+          const alias = 'libonnxruntime.so.1';
+          fs.symlinkSync(versioned, path.join(path.dirname(dst), alias));
+          fs.symlinkSync(alias, dst);
+        }
+      } else {
+        const empty = (file === runtime && options.ortEmpty) || (file === daemon && options.daemonEmpty);
+        fs.writeFileSync(dst, empty ? '' : contents);
+        if (file === daemon) fs.chmodSync(dst, options.daemonNotExecutable ? 0o644 : 0o755);
+      }
     }
 
     const cargoHome = path.join(root, 'fixture-cargo');
@@ -639,10 +663,40 @@ function runPostinstallFixture(options) {
     const events = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : [];
     const releaseRequests = events.filter((event) => event.includes('/releases/'));
     assert.strictEqual(releaseRequests.length, options.fast || options.unsupported ? 0 : 1, child.stdout + child.stderr);
+    if (options.reuseLatestBundle) {
+      assert.deepStrictEqual(events, ['/version:live', '/repos/scooter-lacroix/LeIndex/releases/latest']);
+      assert.match(child.stdout, /LeIndex already installed/);
+    }
     assert.strictEqual(events.includes('/cargo'), Boolean(options.freshCargo));
     assert.strictEqual(fs.readFileSync(existingCargoBinary, 'utf8'), 'user-owned Cargo install');
     if (options.replaced) assert(events.includes('/version:staged'));
-    if (options.badChecksum || options.missingDaemon) assert(!events.includes('/version:staged'));
+    const installedDaemon = path.join(root, daemon);
+    if (options.replaced && (options.daemonDirectory || options.daemonSymlink || options.daemonNotExecutable || options.daemonEmpty)) {
+      assert(fs.lstatSync(installedDaemon).isFile());
+      fs.accessSync(installedDaemon, fs.constants.X_OK);
+    }
+    if (options.daemonSymlink) {
+      assert.strictEqual(fs.readFileSync(daemonTarget, 'utf8'), before[daemon]);
+      if (options.publishFailure) {
+        assert(fs.lstatSync(installedDaemon).isSymbolicLink());
+        assert.strictEqual(fs.realpathSync(installedDaemon), fs.realpathSync(daemonTarget));
+      }
+    }
+    if (options.ortAliasChain) assert.strictEqual(fs.readlinkSync(path.join(root, runtime)), 'libonnxruntime.so.1');
+    if (options.incomingVersionedOnly || options.incomingEmptyRuntime) {
+      assert.match(child.stderr, /Bundle lib\/ did not contain a usable ORT runtime library/);
+    }
+    if (options.badChecksum || options.missingDaemon || options.incomingVersionedOnly || options.incomingEmptyRuntime) {
+      assert(!events.includes('/version:staged'));
+    }
+    if (options.emptyBundleDaemon) {
+      assert.match(child.stderr, /Unix release bundle did not provide a usable bin\/leindexd/);
+      assert(!events.includes('/version:staged'));
+    }
+    if (options.emptyCargoDaemon) {
+      assert.match(child.stderr, /Exact Cargo install provided an unusable leindexd/);
+      assert(!events.includes('/version:staged'));
+    }
     if (options.wrongCargoVersion) assert.match(child.stderr, /Executable version mismatch/);
     if (options.noCargoDaemon) assert.match(child.stderr, /Exact Cargo install did not provide leindexd/);
     if (options.otherPin && options.offline) assert.match(child.stderr, /Cargo fallback would install package version/);
@@ -722,6 +776,20 @@ const postinstallFixtures = [
   { current: true, noDaemon: true, replaced: true },
   { current: true, noAssets: true, pin: true, replaced: true },
   { current: true, fast: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', reuseLatestBundle: true },
+  { existingVersion: '2.3.0', releaseVersion: '2.3.0', reuseLatestBundle: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', noAssets: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', ortVersionedOnly: true, replaced: true },
+  { platform: 'darwin', arch: 'arm64', existingVersion: '2.2.0', releaseVersion: '2.2.0', ortVersionedOnly: true, replaced: true },
+  { platform: 'win32', existingVersion: '2.2.0', releaseVersion: '2.2.0', ortEmpty: true, replaced: true },
+  { releaseVersion: '2.2.0', incomingVersionedOnly: true, fail: true },
+  { platform: 'win32', releaseVersion: '2.2.0', incomingEmptyRuntime: true, fail: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', noDaemon: true, replaced: true },
+  { current: true, daemonDirectory: true, replaced: true },
+  { current: true, daemonEmpty: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', daemonDirectory: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', explicitLatest: true, daemonDirectory: true, replaced: true },
+  { existingVersion: '2.2.0', releaseVersion: '2.2.0', legacy: true, replaced: true },
   { existingVersion: '2.1.0', releaseVersion: '2.1.0', pin: true, prefixedPin: true, fast: true },
   { current: true, releaseVersion: '2.1.0', pin: true, replaced: true },
   { current: true, releaseVersion: '2.3.0', explicitLatest: true, replaced: true },
@@ -742,6 +810,7 @@ const postinstallFixtures = [
   { badChecksum: true, fail: true },
   { missingRuntime: true, fail: true },
   { missingDaemon: true, fail: true },
+  { emptyBundleDaemon: true, fail: true },
   { wrongVersion: true, fail: true },
   { publishFailure: true, fail: true },
   { publishFailure: true, rollbackFailure: true, fail: true },
@@ -753,8 +822,17 @@ const postinstallFixtures = [
   { fresh: true, offline: true, freshCargo: true, replaced: true },
   { fresh: true, offline: true, freshCargo: true, wrongCargoVersion: true, fail: true },
   { fresh: true, offline: true, freshCargo: true, noCargoDaemon: true, fail: true },
+  { fresh: true, orphanedAssets: true, offline: true, freshCargo: true, emptyCargoDaemon: true, fail: true },
   { fresh: true, pin: true, otherPin: '1.9.0', offline: true, fail: true },
-  ...(process.platform !== 'win32' ? [{ danglingRuntime: true, fail: true }, { aliasPath: true, replaced: true }] : []),
+  ...(process.platform !== 'win32' ? [
+    { danglingRuntime: true, fail: true },
+    { aliasPath: true, replaced: true },
+    { existingVersion: '2.2.0', releaseVersion: '2.2.0', ortDanglingAlias: true, replaced: true },
+    { existingVersion: '2.2.0', releaseVersion: '2.2.0', ortAliasChain: true, reuseLatestBundle: true },
+    { existingVersion: '2.2.0', releaseVersion: '2.2.0', daemonNotExecutable: true, pin: true, replaced: true },
+    { existingVersion: '2.2.0', releaseVersion: '2.2.0', daemonSymlink: true, replaced: true },
+    { existingVersion: '2.2.0', releaseVersion: '2.2.0', daemonSymlink: true, publishFailure: true, fail: true },
+  ] : []),
   { fresh: true, platform: 'win32', pin: true, replaced: true },
   { platform: 'win32', publishFailure: true, fail: true },
   { platform: 'darwin', arch: 'arm64', replaced: true },
