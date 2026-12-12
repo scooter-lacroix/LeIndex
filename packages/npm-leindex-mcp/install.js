@@ -281,14 +281,30 @@ function getBinaryName() {
   return process.platform === 'win32' ? 'leindex.exe' : 'leindex';
 }
 
-function requestResponse(url, options = {}, redirectCount = 0) {
+function releaseLookupAbortError() {
+  const error = new Error('GitHub release metadata request was aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+function requestResponse(url, options = {}, signal, redirectCount = 0) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(releaseLookupAbortError());
+      return;
+    }
+
+    const stopWatching = () => signal?.removeEventListener('abort', abort);
+    const abort = () => {
+      const error = releaseLookupAbortError();
+      reject(error);
+      if (!request.destroyed) request.destroy(error);
+    };
+
     const request = https.get(url, options, (response) => {
-      if (options.signal?.aborted) {
-        const error = new Error('GitHub release metadata request was aborted');
-        error.name = 'AbortError';
-        error.code = 'ABORT_ERR';
-        reject(error);
+      if (signal?.aborted) {
+        reject(releaseLookupAbortError());
         response.destroy();
         return;
       }
@@ -298,8 +314,10 @@ function requestResponse(url, options = {}, redirectCount = 0) {
       if (isRedirect && response.headers.location) {
         // Metadata does not need the redirect body. Closing it also disposes
         // an unfinished previous hop even if the next request finishes first.
-        if (options.signal) response.destroy();
-        else response.resume();
+        if (signal) {
+          stopWatching();
+          response.destroy();
+        } else response.resume();
 
         if (redirectCount >= MAX_REDIRECTS) {
           const error = new Error(`Too many redirects while fetching ${url}`);
@@ -308,14 +326,23 @@ function requestResponse(url, options = {}, redirectCount = 0) {
           return;
         }
 
-        resolve(requestResponse(response.headers.location, options, redirectCount + 1));
+        resolve(requestResponse(response.headers.location, options, signal, redirectCount + 1));
         return;
       }
 
       resolve(response);
     });
     request.on('error', reject);
-    if (options.signal) request.once('close', () => request.off('error', reject));
+    if (signal) {
+      // On the earliest supported Node 16, native AbortSignal support stops
+      // observing after the request is sent, before a server replies.
+      request.once('close', () => {
+        stopWatching();
+        request.off('error', reject);
+      });
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }
   });
 }
 
@@ -433,7 +460,6 @@ function readReleaseResponse(response) {
 async function fetchJson(url) {
   const controller = new AbortController();
   const options = {
-    signal: controller.signal,
     headers: {
       'User-Agent': '@leindex/mcp installer',
       'Accept': 'application/vnd.github+json'
@@ -458,7 +484,7 @@ async function fetchJson(url) {
 
   async function lookup() {
     try {
-      response = await requestResponse(url, options);
+      response = await requestResponse(url, options, controller.signal);
     } catch (error) {
       if (isReleaseTransportUnavailable(error.code)) error.releaseLookupUnavailable = true;
       throw error;

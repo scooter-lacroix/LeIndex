@@ -206,7 +206,11 @@ assert.strictEqual(installer.LIB_DIR, path.join(__dirname, 'lib'), 'install.js L
         const unsupported = ['EPERM', 'EACCES', 'ENOTSUP', 'EINVAL'].includes(err && err.code);
         if (!unsupported) throw err;
       } finally {
-        fs.rmSync(rootLink, { force: true });
+        try {
+          fs.unlinkSync(rootLink);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
       }
     }
     try {
@@ -507,16 +511,19 @@ function fixturePostinstallIo() {
   }
 
   function controlledMetadata(request, route, requestOptions, receive, body) {
-    const { signal } = requestOptions;
-    assert(signal && !signal.aborted);
-    const abort = () => {
+    // No native abort listener: simulate a request whose outgoing stream
+    // finished, which on Node 16.0.0 can detach native cancellation early.
+    assert.strictEqual(requestOptions.signal, undefined);
+    request.destroy = (error) => {
+      assert(!request.destroyed, 'metadata must cancel an owned request only once');
+      assert.strictEqual(error.code, 'ABORT_ERR');
+      request.destroyed = true;
       trace('deadline:request-aborted');
-      request.emit('error', Object.assign(new Error('fixture request aborted'), { code: 'ABORT_ERR' }));
+      request.emit('error', error);
       request.emit('close');
     };
-    signal.addEventListener('abort', abort, { once: true });
     request.once('close', () => {
-      signal.removeEventListener('abort', abort);
+      request.destroyed = true;
       setImmediate(() => assert.strictEqual(request.listenerCount('error'), 0));
     });
 
