@@ -569,7 +569,17 @@ function fixturePostinstallIo() {
           throw new Error('fixture failed binary restore');
         }
       }
+      if (options.rollbackLib && destination === path.join(root, 'lib') && path.basename(source).startsWith('backup-')) {
+        throw new Error('fixture failed library restore');
+      }
       return rename(source, destination);
+    };
+  }
+  if (options.rollbackWithoutBackup) {
+    const remove = fs.rmSync;
+    fs.rmSync = (target, ...args) => {
+      if (target === path.join(root, 'lib')) throw new Error('fixture failed to remove newly published library');
+      return remove(target, ...args);
     };
   }
 }
@@ -654,6 +664,8 @@ function runPostinstallFixture(options) {
       }
     }
     if (options.rollbackFailure) delete expected[binary];
+    if (options.rollbackLib) delete expected[runtime];
+    if (options.rollbackWithoutBackup) expected[runtime] = 'new runtime';
     for (const file of [binary, daemon, runtime, ...Object.keys(wrappers)]) {
       const dst = path.join(root, file);
       const bytes = fs.existsSync(dst) ? fs.readFileSync(dst, 'utf8') : undefined;
@@ -662,15 +674,40 @@ function runPostinstallFixture(options) {
 
     const entries = fs.readdirSync(root);
     const leftovers = entries.filter((name) => name.startsWith('.leindex-install-'));
-    assert.strictEqual(entries.includes('.leindex-postinstall.lock'), Boolean(options.rollbackFailure));
-    assert.strictEqual(leftovers.length, options.rollbackFailure ? 1 : 0);
-    if (options.rollbackFailure) {
-      assert.match(child.stderr, /fixture failed binary restore/);
-      assert.match(child.stderr, /Install lock retained/);
-      const staging = path.join(root, leftovers[0]);
+    const retained = Boolean(options.rollbackFailure || options.rollbackLib || options.rollbackWithoutBackup);
+    assert.strictEqual(entries.includes('.leindex-postinstall.lock'), retained);
+    assert.strictEqual(leftovers.length, retained ? 1 : 0);
+    if (retained) {
+      const realRoot = fs.realpathSync(root);
+      const staging = path.join(realRoot, leftovers[0]);
       const backups = fs.readdirSync(staging).filter((name) => name.startsWith('backup-'));
-      assert.strictEqual(backups.length, 1);
-      assert.strictEqual(fs.readFileSync(path.join(staging, backups[0]), 'utf8'), before[binary]);
+      const expectedBackups = new Set([
+        ...(options.rollbackFailure ? [path.join('bin', path.basename(binary))] : []),
+        ...(options.rollbackLib ? [path.join('lib', path.basename(runtime))] : []),
+      ]);
+      assert.match(child.stderr, /Install lock retained/);
+      assert.match(child.stderr, /recover any retained staging backups before removing the empty lock directory/);
+      assert(child.stderr.includes(`Staging retained at ${JSON.stringify(staging)}`), child.stderr);
+      if (options.rollbackFailure) assert.match(child.stderr, /fixture failed binary restore/);
+      if (options.rollbackLib) assert.match(child.stderr, /fixture failed library restore/);
+      if (options.rollbackWithoutBackup) {
+        assert.match(child.stderr, /fixture failed to remove newly published library/);
+        assert.doesNotMatch(child.stderr, /previous installation backups|backups retained/i);
+      }
+      assert.strictEqual(backups.length, expectedBackups.size);
+      assert.strictEqual(child.stderr.split('\n').filter((line) => line.startsWith('   "') && line.includes(' -> "')).length,
+        expectedBackups.size);
+      for (const name of backups) {
+        const backup = path.join(staging, name);
+        const directory = fs.statSync(backup).isDirectory();
+        const key = directory ? path.join('lib', path.basename(runtime)) : path.join('bin', path.basename(binary));
+        const original = directory ? path.join(realRoot, 'lib') : path.join(realRoot, key);
+        assert(expectedBackups.delete(key), `Unexpected backup ${backup}`);
+        assert.strictEqual(fs.readFileSync(directory ? path.join(backup, path.basename(runtime)) : backup, 'utf8'),
+          directory ? before[runtime] : before[binary]);
+        assert(child.stderr.includes(`${JSON.stringify(backup)} -> ${JSON.stringify(original)}`), child.stderr);
+      }
+      assert.strictEqual(expectedBackups.size, 0);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -708,6 +745,9 @@ const postinstallFixtures = [
   { wrongVersion: true, fail: true },
   { publishFailure: true, fail: true },
   { publishFailure: true, rollbackFailure: true, fail: true },
+  { publishFailure: true, rollbackFailure: true, rollbackLib: true, fail: true },
+  { publishFailure: true, rollbackLib: true, fail: true },
+  { fresh: true, publishFailure: true, rollbackWithoutBackup: true, fail: true },
   { legacy: true, replaced: true },
   { legacy: true, publishFailure: true, fail: true },
   { fresh: true, offline: true, freshCargo: true, replaced: true },

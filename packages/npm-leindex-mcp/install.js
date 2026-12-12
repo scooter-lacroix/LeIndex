@@ -609,17 +609,25 @@ function publishInstall(staging, updates) {
     }
   } catch (error) {
     const failures = [];
+    const retainedBackups = [];
     for (const entry of changes.reverse()) {
       try {
         if (entry.published) fs.rmSync(entry.destination, { recursive: true, force: true });
         if (entry.saved) fs.renameSync(entry.backup, entry.destination);
       } catch (restoreError) {
         failures.push(`${entry.destination}: ${restoreError.message}`);
+        if (entry.saved) {
+          retainedBackups.push(`${JSON.stringify(entry.backup)} -> ${JSON.stringify(entry.destination)}`);
+        }
       }
     }
     if (failures.length) {
+      const backups = retainedBackups.length
+        ? `\n   Previous installation backups (retained copy -> original path):\n   ${retainedBackups.join('\n   ')}`
+        : '';
       const rollbackError = new Error(
-        `Publish failed: ${error.message}; rollback could not finish: ${failures.join('; ')}. Backups retained at ${staging}`
+        `Publish failed: ${error.message}; rollback could not finish: ${failures.join('; ')}. `
+        + `Staging retained at ${JSON.stringify(staging)}. Keep this directory until installation recovery is complete.${backups}`
       );
       rollbackError.code = 'INSTALL_ROLLBACK';
       throw rollbackError;
