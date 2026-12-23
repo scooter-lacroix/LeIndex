@@ -147,10 +147,6 @@ LeIndex call replaces chains of `Grep → Read → Read → Read`.
 cargo install leindex
 leindex setup
 
-# npm (Cursor / Claude Code / VS Code users)
-npm install -g @leindex/mcp
-npm run setup --prefix "$(npm root -g)/@leindex/mcp"
-
 # PyPI (Python users; bootstraps the Rust binary via cargo)
 pip install leindex && leindex setup
 
@@ -158,6 +154,11 @@ pip install leindex && leindex setup
 curl -fsSL https://raw.githubusercontent.com/scooter-lacroix/LeIndex/master/install.sh -o install-leindex.sh
 bash install-leindex.sh && leindex setup
 ```
+
+**npm wrapper availability:** npm and native releases are published separately.
+Use a native install above unless the published npm wrapper supports the native
+bundle you are installing. Older wrappers expect a separate `leindex-embed`
+executable, which integrated-worker bundles do not ship.
 
 The setup wizard selects local Qwen3 ONNX, managed EmbeddingGemma2 GGUF, an
 external embeddings server, or the existing configuration. TF-IDF and the PDG
@@ -252,15 +253,15 @@ leindex analyze "how authorization is enforced"
 {
   "mcpServers": {
     "leindex": {
-      "command": "npx",
-      "args": ["-y", "@leindex/mcp"]
+      "command": "leindex",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Replace `npx -y @leindex/mcp` with `leindex mcp` if you installed the binary
-directly. To expose experimental features to the spawned server, pass them in
+If your MCP client cannot find `leindex` on its PATH, set `command` to the
+full path of the installed binary. To expose experimental features to the spawned server, pass them in
 an `env` block — an MCP server only sees variables its client sets:
 
 ```json
