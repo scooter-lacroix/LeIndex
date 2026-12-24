@@ -24,7 +24,7 @@ def _make_target(temp_dir: Path) -> bootstrap.InstallTarget:
         cargo_bin=cargo_bin,
         cargo_binary=cargo_bin / bootstrap.binary_name("cargo"),
         leindex_binary=cargo_bin / bootstrap.binary_name("leindex"),
-        embed_binary=cargo_bin / bootstrap.binary_name("leindex-embed"),
+        embed_binary=cargo_bin / bootstrap.binary_name("leindex"),
     )
 
 
@@ -48,13 +48,17 @@ class BootstrapTests(unittest.TestCase):
         ):
             self.assertEqual(bootstrap.desired_version(), "9.9.9")
 
-    def test_resolve_target_includes_embed_binary(self) -> None:
-        # VAL-PYPI-008: the install target must know about the worker binary
-        # path so it can be bootstrapped alongside the main binary.
+    def test_resolve_target_uses_integrated_embed_worker(self) -> None:
+        # The current worker is a re-exec mode of the main native binary.
+        # Retain the compatibility field but do not require a retired binary.
         with tempfile.TemporaryDirectory() as temp_dir:
             with mock.patch.dict(os.environ, {"CARGO_HOME": temp_dir}, clear=False):
                 target = bootstrap.resolve_target()
-            self.assertEqual(target.embed_binary.name, bootstrap.binary_name("leindex-embed"))
+            self.assertEqual(target.embed_binary, target.leindex_binary)
+            self.assertEqual(target.leindex_binary.name, bootstrap.binary_name("leindex"))
+            with mock.patch.object(bootstrap, "run_checked") as run_checked:
+                bootstrap.ensure_worker_present(target, interactive=False)
+            run_checked.assert_not_called()
 
     def test_ensure_leindex_installed_uses_existing_binary(self) -> None:
         # Use the version override so the "wanted" version is deterministic and
@@ -86,8 +90,8 @@ class BootstrapTests(unittest.TestCase):
             read_version.assert_called_once_with(target.leindex_binary)
             ensure_cargo.assert_not_called()
             install_leindex.assert_not_called()
-            # VAL-PYPI-008: the worker presence is checked even when the main
-            # binary is already current.
+            # The compatibility check remains called; it is a no-op for the
+            # integrated worker, verified by the target-layout fixture.
             ensure_worker.assert_called_once()
 
     def test_ensure_leindex_installed_installs_when_outdated(self) -> None:
@@ -133,9 +137,10 @@ class BootstrapTests(unittest.TestCase):
         def fake_run_checked(command, message):
             captured["cmd"] = list(command)
 
-        with mock.patch.object(bootstrap, "run_checked", side_effect=fake_run_checked):
+        with mock.patch.object(bootstrap, "run_checked", side_effect=fake_run_checked) as run_checked:
             bootstrap.install_leindex(Path("/fake/cargo"), "1.8.1")
 
+        run_checked.assert_called_once()
         cmd = captured["cmd"]
         self.assertIn("--features", cmd)
         self.assertEqual(cmd[cmd.index("--features") + 1], "onnx")
@@ -151,7 +156,7 @@ class BootstrapTests(unittest.TestCase):
                 cargo_bin=cargo_home / "bin",
                 cargo_binary=cargo_home / "bin" / bootstrap.binary_name("cargo"),
                 leindex_binary=cargo_home / "bin" / bootstrap.binary_name("leindex"),
-                embed_binary=cargo_home / "bin" / bootstrap.binary_name("leindex-embed"),
+                embed_binary=cargo_home / "bin" / bootstrap.binary_name("leindex"),
             )
 
             with (
@@ -171,7 +176,7 @@ class BootstrapTests(unittest.TestCase):
                 cargo_bin=cargo_home / "bin",
                 cargo_binary=cargo_home / "bin" / bootstrap.binary_name("cargo"),
                 leindex_binary=cargo_home / "bin" / bootstrap.binary_name("leindex"),
-                embed_binary=cargo_home / "bin" / bootstrap.binary_name("leindex-embed"),
+                embed_binary=cargo_home / "bin" / bootstrap.binary_name("leindex"),
             )
 
             with (

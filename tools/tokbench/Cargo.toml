@@ -23,7 +23,7 @@ sha2 = "0.10"
 # Same crate+version the root crate's onnx feature pins (one lockfile entry,
 # zero new dependency trees). Used to count REAL tokens from the LeIndex
 # embedder tokenizer.json; chars/4 stays the labelled fallback.
-tokenizers = "0.20"
+tokenizers = "0.23"
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]

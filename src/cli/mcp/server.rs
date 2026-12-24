@@ -1090,7 +1090,6 @@ pub(crate) fn hydration_for_tool(canonical_name: &str) -> Hydration {
         | "leindex_edit_preview"
         | "leindex_edit_apply"
         | "leindex_rename_symbol"
-        | "leindex_git_status"
         | "leindex_git_diff"
         | "leindex_phase_analysis" => Hydration::Graph,
         _ => Hydration::None,

@@ -817,7 +817,6 @@ fn test_idle_timeout_causes_exit() {
 
 #[cfg(feature = "onnx")]
 fn test_encoding(marker: u64) -> tokenizers::Encoding {
-    use std::collections::HashMap;
     tokenizers::Encoding::new(
         vec![marker as u32, (marker + 1) as u32],
         vec![0, 0],
@@ -827,7 +826,7 @@ fn test_encoding(marker: u64) -> tokenizers::Encoding {
         vec![0, 0],
         vec![1, 1],
         vec![],
-        HashMap::new(),
+        Default::default(),
     )
 }
 

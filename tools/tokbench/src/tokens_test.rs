@@ -22,12 +22,11 @@ fn test_estimate_tokens_divides_by_four_rounding_up() {
 
 /// One token per whitespace-separated word, from a fixed vocabulary.
 fn fixed_tokenizer() -> Tokenizer {
-    let vocab: std::collections::HashMap<String, u32> =
-        ["fn", "main", "println", "tokbench", "corpus", "task"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, word)| (word.to_string(), index as u32))
-            .collect();
+    let vocab = ["fn", "main", "println", "tokbench", "corpus", "task"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, word)| (word.to_string(), index as u32))
+        .collect();
     let model = WordLevel::builder()
         .vocab(vocab)
         .build()

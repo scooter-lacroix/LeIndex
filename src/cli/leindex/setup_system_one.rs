@@ -561,7 +561,7 @@ pub(super) fn configure_interactive(config: &mut LeIndexConfig) -> Result<(), Se
 
     let mode_choice = Select::new()
         .with_prompt("System-One gate mode")
-        .items(&[
+        .items([
             "off (inert)",
             "shadow (decide and log only)",
             "enforce (apply decisions)",
@@ -576,7 +576,7 @@ pub(super) fn configure_interactive(config: &mut LeIndexConfig) -> Result<(), Se
     if mode != "off" {
         let provider_choice = Select::new()
             .with_prompt("Provider")
-            .items(&["laya (local)", "jev (TypeSafe, remote)", "openai (remote)"])
+            .items(["laya (local)", "jev (TypeSafe, remote)", "openai (remote)"])
             .default(provider_index(&original.provider))
             .interact()
             .map_err(prompt_error)?;
@@ -586,7 +586,7 @@ pub(super) fn configure_interactive(config: &mut LeIndexConfig) -> Result<(), Se
         let managed = provider == "laya"
             && Select::new()
                 .with_prompt("Laya backend")
-                .items(&[
+                .items([
                     "managed: LeIndex runs llama-server with a local GGUF",
                     "external: an existing HTTP endpoint",
                 ])

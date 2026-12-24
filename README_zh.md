@@ -8,7 +8,7 @@
 [![MCP Server](https://img.shields.io/badge/MCP-Server-blue?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Tests](https://img.shields.io/badge/Tests-339%2F339-passing-success?style=for-the-badge)](https://github.com/scooter-lacroix/leindex)
 [![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.2.0-blue?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-2.2.1-blue?style=for-the-badge)](CHANGELOG.md)
 
 **纯 Rust 代码搜索与分析引擎**
 
@@ -52,7 +52,7 @@ LeIndex 由 5 个生产可用 Rust crate 组成：
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-│                             LeIndex 2.2.0 Architecture                                 │
+│                             LeIndex 2.2.1 Architecture                                 │
 ├─────────────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                         │
 │  ┌──────────────────────┐  ┌──────────────────────┐                                     │
@@ -149,7 +149,7 @@ cargo build --release --bins
 
 ```bash
 leindex --version
-# Output: leindex 2.2.0
+# Output: leindex 2.2.1
 ```
 
 ### 基本使用

@@ -140,24 +140,42 @@ LeIndex call replaces chains of `Grep → Read → Read → Read`.
 
 ## Quick start
 
-**Install** (pick one — then run `leindex setup` to provision the neural path):
+**Install** (choose one route, then run `leindex setup` to provision neural search):
+
+Check the [latest release](https://github.com/scooter-lacroix/LeIndex/releases/latest)
+for a matching prebuilt archive. [v2.2.0](https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.0)
+ships Linux x64 and ARM64, Apple Silicon macOS, and Windows x64 archives, but
+no Intel macOS or native Windows ARM64 archive. On Windows x64, extract the
+matching ZIP, keep `bin/` and `lib/` together, and add `bin/` to your `PATH`
+or use the full path to `leindex.exe`. If no archive matches, use the Cargo
+option when its Rust and native build requirements are available.
+
+**Linux/macOS shell installer:**
 
 ```bash
-# cargo (Rust users)
+curl -fsSL https://raw.githubusercontent.com/scooter-lacroix/LeIndex/master/install.sh -o install-leindex.sh
+bash install-leindex.sh && "${CARGO_HOME:-$HOME/.cargo}/bin/leindex" setup
+```
+
+**Cargo (build from source):**
+
+```bash
 cargo install leindex
 leindex setup
-
-# npm (Cursor / Claude Code / VS Code users)
-npm install -g @leindex/mcp
-npm run setup --prefix "$(npm root -g)/@leindex/mcp"
-
-# PyPI (Python users; bootstraps the Rust binary via cargo)
-pip install leindex && leindex setup
-
-# prebuilt release bundle
-curl -fsSL https://raw.githubusercontent.com/scooter-lacroix/LeIndex/master/install.sh -o install-leindex.sh
-bash install-leindex.sh && leindex setup
 ```
+
+**PyPI (bootstraps the Rust binary via Cargo):**
+
+```bash
+pip install leindex && leindex setup
+```
+
+**npm wrapper availability:** npm and the native release are published
+separately. On a fresh install, the public `@leindex/mcp@1.9.5` wrapper follows
+the latest GitHub release but expects a separate `leindex-embed` executable.
+It can't complete a prebuilt install from an integrated-worker bundle that
+omits that file. Use one of the native routes above unless a compatible
+wrapper has been published to npm.
 
 The setup wizard selects local Qwen3 ONNX, managed EmbeddingGemma2 GGUF, an
 external embeddings server, or the existing configuration. TF-IDF and the PDG
@@ -246,22 +264,23 @@ leindex search "authentication flow"
 leindex analyze "how authorization is enforced"
 ```
 
-**Connect your agent** (MCP stdio):
+**Connect your agent** (MCP stdio, using the installed `leindex` binary):
 
 ```json
 {
   "mcpServers": {
     "leindex": {
-      "command": "npx",
-      "args": ["-y", "@leindex/mcp"]
+      "command": "leindex",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Replace `npx -y @leindex/mcp` with `leindex mcp` if you installed the binary
-directly. To expose experimental features to the spawned server, pass them in
-an `env` block — an MCP server only sees variables its client sets:
+If your MCP client can't find `leindex` on `PATH`, set `command` to the full
+path to the installed binary. To expose experimental features to the spawned
+server, pass them in an `env` block; an MCP server only sees variables its
+client sets:
 
 ```json
 {

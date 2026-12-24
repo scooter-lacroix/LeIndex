@@ -126,10 +126,9 @@ fn test_measure_flags_tokenizer_failure_and_run_restarts_with_estimator() {
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
 
     // Fixed vocabulary that does NOT contain the words of task 1's output.
-    let vocab: std::collections::HashMap<String, u32> =
-        [("only".to_string(), 0u32), ("known".to_string(), 1)]
-            .into_iter()
-            .collect();
+    let vocab = [("only".to_string(), 0u32), ("known".to_string(), 1)]
+        .into_iter()
+        .collect();
     let model = WordLevel::builder().vocab(vocab).build().unwrap();
     let mut tokenizer = Tokenizer::new(model);
     tokenizer.with_pre_tokenizer(Some(Whitespace));

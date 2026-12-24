@@ -629,10 +629,10 @@ fn apply_set_at(path: &Path, key: &str, value: &str) -> Result<PathBuf> {
     }
     let new_value =
         parse_toml_value(value).with_context(|| format!("invalid TOML value for '{key}'"))?;
-    let mut root = load_table_at(path)?;
+    let (mut root, original_yaml) = load_table_at(path)?;
     let table = ensure_table_path(&mut root, &segments[..segments.len() - 1], key)?;
     table.insert(segments[segments.len() - 1].to_string(), new_value);
-    commit_table_at(path, &root, key, None)
+    commit_table_at(path, &root, original_yaml, key, None)
 }
 
 /// Remove one dotted key (or section), then typed-deserialize + save. Unset
@@ -646,7 +646,7 @@ fn apply_unset_at(path: &Path, key: &str) -> Result<PathBuf> {
     if !path.exists() {
         bail!("config file does not exist: {}", path.display());
     }
-    let mut root = load_table_at(path)?;
+    let (mut root, original_yaml) = load_table_at(path)?;
     // Dangling references BEFORE the edit: the repair path only defers
     // validation for dangling references it did not create (see
     // `commit_table_at`). A pre-edit document that fails to deserialize
@@ -670,7 +670,7 @@ fn apply_unset_at(path: &Path, key: &str) -> Result<PathBuf> {
     if table.remove(last).is_none() {
         bail!("key '{key}' is not set");
     }
-    commit_table_at(path, &root, key, Some(&pre_dangling))
+    commit_table_at(path, &root, original_yaml, key, Some(&pre_dangling))
 }
 
 fn key_segments(key: &str) -> Result<Vec<&str>> {
@@ -700,23 +700,29 @@ fn parse_toml_value(raw: &str) -> Result<toml::Value> {
 
 /// Config table at `path`; the serde default config when the file is absent
 /// (matching `LeIndexConfig::load_from_path`'s pure-read behavior).
-fn load_table_at(path: &Path) -> Result<toml::Table> {
+fn load_table_at(path: &Path) -> Result<(toml::Table, Option<serde_yaml::Value>)> {
     if !path.exists() {
         let default_str = toml::to_string_pretty(&LeIndexConfig::default())
             .context("failed to serialize the default config")?;
-        return toml::from_str(&default_str).context("failed to parse the default config");
+        return Ok((
+            toml::from_str(&default_str).context("failed to parse the default config")?,
+            None,
+        ));
     }
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-        return toml::from_str(&contents).with_context(|| {
-            format!(
-                "failed to parse {}: fix or remove the file (config set never recovers silently)",
-                path.display()
-            )
-        });
+        return Ok((
+            toml::from_str(&contents).with_context(|| {
+                format!(
+                    "failed to parse {}: fix or remove the file (config set never recovers silently)",
+                    path.display()
+                )
+            })?,
+            None,
+        ));
     }
-    let mut document: serde_yaml::Value = serde_yaml::from_str(&contents).with_context(|| {
+    let original: serde_yaml::Value = serde_yaml::from_str(&contents).with_context(|| {
         format!(
             "failed to parse {} as YAML: fix or remove the file (config set never recovers silently)",
             path.display()
@@ -725,16 +731,18 @@ fn load_table_at(path: &Path) -> Result<toml::Table> {
     // YAML nulls (the bundled template's `model: null`) have no TOML
     // representation; strip them — serde reads an absent optional key and a
     // null one identically, so the typed view is unchanged.
+    let mut document = original.clone();
     crate::config::remove_nulls(&mut document);
     if document.is_null() {
-        return Ok(toml::Table::new());
+        return Ok((toml::Table::new(), Some(original)));
     }
-    serde_yaml::from_value(document).with_context(|| {
+    let table = serde_yaml::from_value(document).with_context(|| {
         format!(
             "failed to parse {} as YAML: fix or remove the file (config set never recovers silently)",
             path.display()
         )
-    })
+    })?;
+    Ok((table, Some(original)))
 }
 
 fn ensure_table_path<'a>(
@@ -778,6 +786,7 @@ fn ensure_table_path<'a>(
 fn commit_table_at(
     path: &Path,
     root: &toml::Table,
+    original_yaml: Option<serde_yaml::Value>,
     key: &str,
     repair: Option<&[CrossRef]>,
 ) -> Result<PathBuf> {
@@ -805,7 +814,7 @@ fn commit_table_at(
             return Err(scrubbed.into());
         }
     }
-    save_document_at(path, root)
+    save_document_at(path, root, original_yaml, key, &config)
 }
 
 /// Validate `config` with the given dangling references blanked out, so a
@@ -1000,16 +1009,97 @@ fn redacted_value(config: &LeIndexConfig) -> Result<toml::Value> {
 /// Writes the EDITED DOCUMENT, never a typed re-serialization: sections the
 /// typed runtime does not own must survive the edit. `.toml` paths keep the
 /// v1 TOML shape.
-fn save_document_at(path: &Path, root: &toml::Table) -> Result<PathBuf> {
+/// Keep the original YAML document for persistence; the TOML table is only
+/// the normalized validation view. Replacing just the edited subtree avoids
+/// discarding explicit nulls in untouched maps (including maps inside lists).
+fn apply_yaml_edit(
+    mut document: serde_yaml::Value,
+    root: &toml::Table,
+    key: &str,
+) -> Result<serde_yaml::Value> {
+    use serde_yaml::{Mapping, Value};
+
+    let segments = key_segments(key)?;
+    let (last, parents) = segments
+        .split_last()
+        .expect("key_segments rejects empty keys");
+    if document.is_null() {
+        document = Value::Mapping(Mapping::new());
+    }
+    let mut current = &mut document;
+    let mut validated = root;
+    for segment in parents {
+        // The table was already validated by commit_table_at. A null
+        // original parent was absent from that normalized table and is
+        // legitimately replaced by the new nested mapping.
+        validated = validated
+            .get(*segment)
+            .and_then(toml::Value::as_table)
+            .context("missing validated config parent")?;
+        let mapping = current.as_mapping_mut().context("expected YAML mapping")?;
+        current = mapping
+            .entry(Value::String((*segment).to_string()))
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+        if current.is_null() {
+            *current = Value::Mapping(Mapping::new());
+        }
+    }
+    let mapping = current.as_mapping_mut().context("expected YAML mapping")?;
+    let yaml_key = Value::String((*last).to_string());
+    if let Some(value) = validated.get(*last) {
+        mapping.insert(yaml_key, serde_yaml::to_value(value)?);
+    } else {
+        mapping.remove(&yaml_key);
+    }
+    Ok(document)
+}
+
+/// Serialize the staged edit and check the exact runtime view independently
+/// from the filesystem persistence step.
+fn render_config_document(
+    path: &Path,
+    root: &toml::Table,
+    original_yaml: Option<serde_yaml::Value>,
+    key: &str,
+    validated: &LeIndexConfig,
+) -> Result<String> {
+    let is_toml = path.extension().and_then(|ext| ext.to_str()) == Some("toml");
+    let rendered = if is_toml {
+        toml::to_string_pretty(root).context("failed to serialize the edited document")?
+    } else if let Some(original) = original_yaml {
+        let edited = apply_yaml_edit(original, root, key)?;
+        serde_yaml::to_string(&edited).context("failed to serialize the edited document")?
+    } else {
+        serde_yaml::to_string(root).context("failed to serialize the edited document")?
+    };
+    if !is_toml {
+        // The runtime reads YAML directly, without the null normalization
+        // used by the TOML validation view. Verify the exact bytes that
+        // will be persisted still decode to the already-validated candidate
+        // (including the existing dangling-reference repair exception).
+        let persisted: LeIndexConfig = serde_yaml::from_str(&rendered).map_err(|e| {
+            anyhow::anyhow!("refusing to save '{key}': the resulting YAML config is invalid: {e}")
+        })?;
+        if &persisted != validated {
+            bail!("'{key}' would change the validated configuration when saved as YAML");
+        }
+    }
+    Ok(rendered)
+}
+
+/// Persist only an already checked document via an atomic replacement.
+fn save_document_at(
+    path: &Path,
+    root: &toml::Table,
+    original_yaml: Option<serde_yaml::Value>,
+    key: &str,
+    validated: &LeIndexConfig,
+) -> Result<PathBuf> {
+    let rendered = render_config_document(path, root, original_yaml, key, validated)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let rendered = if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-        toml::to_string_pretty(root).context("failed to serialize the edited document")?
-    } else {
-        serde_yaml::to_string(root).context("failed to serialize the edited document")?
-    };
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
         .with_context(|| format!("failed to create a temp file next to {}", path.display()))?;
     temp.write_all(rendered.as_bytes())

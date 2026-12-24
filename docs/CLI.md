@@ -573,8 +573,8 @@ Add to `~/.claude/settings.json` or project-local `.claude/settings.json`:
 {
   "mcpServers": {
     "leindex": {
-      "command": "npx",
-      "args": ["-y", "@leindex/mcp"],
+      "command": "leindex",
+      "args": ["mcp"],
       "type": "stdio"
     }
   }
@@ -591,15 +591,15 @@ Optional guidance pack:
 {
   "mcpServers": {
     "leindex": {
-      "command": "npx",
-      "args": ["-y", "@leindex/mcp"]
+      "command": "leindex",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-If you installed the full Rust binary and want to bypass npm, the direct fallback is
-`"command": "leindex", "args": ["mcp"]`.
+If the client cannot find `leindex` on its PATH, use the full path of the
+installed binary in `command`.
 
 #### MCP Tool CLI Bridge
 

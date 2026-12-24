@@ -983,6 +983,10 @@ fn test_set_on_yaml_preserves_untyped_sections() {
         raw.contains("max_file_size"),
         "untyped section emptied: {raw}"
     );
+    assert!(
+        raw.contains("model: null"),
+        "unrelated optional null dropped: {raw}"
+    );
     // ...the edit landed...
     assert!(raw.contains("neural_weight: 0.9"), "edit lost: {raw}");
     // ...and runtime keys outside the edit are untouched.
@@ -1024,6 +1028,75 @@ fn test_unset_on_yaml_preserves_untyped_sections() {
             .remote_api_key_env
             .is_none()
     );
+}
+
+#[test]
+fn test_yaml_set_and_unset_preserve_unrelated_explicit_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_yaml_config(
+        &dir,
+        "vector_store:\n  label: null\n  options:\n    - name: fixture\n      hint: null\nsearch:\n  neural_weight: 0.4\n",
+    );
+    let original: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+    apply_set_at(&path, "search.neural_weight", "0.9").unwrap();
+    let edited: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(edited["vector_store"], original["vector_store"]);
+    assert_eq!(
+        LeIndexConfig::load_from_path(&path)
+            .unwrap()
+            .search
+            .neural_weight,
+        0.9
+    );
+
+    apply_unset_at(&path, "search.neural_weight").unwrap();
+    let edited: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(edited["vector_store"], original["vector_store"]);
+    assert!(edited["search"].as_mapping().unwrap().is_empty());
+}
+
+#[test]
+fn test_yaml_set_replaces_null_parent_and_preserves_other_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_yaml_config(&dir, "search: null\nvector_store: null\n");
+    apply_set_at(&path, "search.neural_weight", "0.9").unwrap();
+    let edited: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(edited.as_mapping().unwrap().contains_key("vector_store"));
+    assert!(edited["vector_store"].is_null());
+    assert_eq!(
+        LeIndexConfig::load_from_path(&path)
+            .unwrap()
+            .search
+            .neural_weight,
+        0.9
+    );
+}
+
+#[test]
+fn test_yaml_unrelated_edits_reject_invalid_rendered_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_yaml_config(
+        &dir,
+        "search:\n  neural_weight: null\nmcp:\n  prewarm: full\n",
+    );
+    let before = std::fs::read(&path).unwrap();
+    assert!(LeIndexConfig::load_from_path(&path).is_err());
+
+    assert!(apply_set_at(&path, "mcp.prewarm", "\"off\"").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(apply_unset_at(&path, "mcp.prewarm").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A targeted edit can repair the invalid field without rewriting unrelated settings.
+    apply_set_at(&path, "search.neural_weight", "0.4").unwrap();
+    let config = LeIndexConfig::load_from_path(&path).unwrap();
+    assert_eq!(config.search.neural_weight, 0.4);
+    assert_eq!(config.mcp.prewarm, "full");
 }
 
 #[test]

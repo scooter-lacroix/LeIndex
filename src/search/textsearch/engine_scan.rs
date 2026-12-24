@@ -178,19 +178,13 @@ pub(crate) fn path_stays_inside(
     })
 }
 
-/// Whether an index-seeded candidate may still be read: its path was
-/// recorded at inventory time and may have been re-pointed since, and a
-/// tracked regular file swapped for a symlink (at the leaf or via a parent
-/// component) would be followed into content outside the root. Fresh-walk
-/// candidates cannot escape (the walk does not follow links) and explicit
-/// file roots are caller-requested paths, so only index-seeded candidates
-/// are revalidated.
+/// Validate the read against the root of an indexed query. That includes
+/// live additions discovered beside the index, not only recorded file IDs.
+/// The filesystem can change between inventory and opening any candidate.
 pub(crate) fn index_candidate_contained(
     candidate: &Candidate,
     root_canonical: Option<&std::path::Path>,
+    indexed: bool,
 ) -> bool {
-    match (candidate.id, root_canonical) {
-        (Some(_), Some(root)) => path_stays_inside(&candidate.abs, Some(root)),
-        _ => true,
-    }
+    !indexed || path_stays_inside(&candidate.abs, root_canonical)
 }

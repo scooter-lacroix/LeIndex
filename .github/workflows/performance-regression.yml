@@ -15,6 +15,21 @@ on:
       - "benches/mcp_tool_latency.rs"
       - "scripts/check-performance.sh"
 
+  pull_request:
+    branches: [master]
+    paths:
+      - "src/cli/**"
+      - "src/search/**"
+      - "src/graph/**"
+      - "src/storage/**"
+      - "src/embed/**"
+      - "benches/mcp_tool_latency.rs"
+      - "scripts/check-performance.sh"
+      - ".github/workflows/performance-regression.yml"
+
+permissions:
+  contents: read
+
 jobs:
   performance:
     runs-on: ubuntu-latest

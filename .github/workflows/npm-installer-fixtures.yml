@@ -1,0 +1,61 @@
+name: npm installer fixtures
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'packages/npm-leindex-mcp/**'
+      - '.github/workflows/npm-installer-fixtures.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installer-fixtures:
+    name: npm installer fixtures (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+          - runner: windows-2025
+            platform: win32
+            arch: x64
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+
+    defaults:
+      run:
+        working-directory: packages/npm-leindex-mcp
+    env:
+      LEINDEX_SKIP_POST_INSTALL_HOOK: '1'
+      EXPECTED_NODE_VERSION: v24.22.3
+      EXPECTED_PLATFORM: ${{ matrix.platform }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+          architecture: ${{ matrix.arch }}
+      - name: Verify native, clean test environment
+        run: >-
+          node -e "const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          assert.equal(process.version, process.env.EXPECTED_NODE_VERSION);
+          assert.equal(process.platform, process.env.EXPECTED_PLATFORM);
+          assert.equal(process.arch, process.env.EXPECTED_ARCH);
+          assert(!fs.existsSync('bin/leindex') && !fs.existsSync('bin/leindex.exe'),
+          'Do not run a preinstalled binary in this job');"
+      - name: Run offline installer tests
+        # The suite has no dependency setup. Do not invoke npm install or
+        # publish; archive extraction and network are stubbed in the tests.
+        run: node test.js
