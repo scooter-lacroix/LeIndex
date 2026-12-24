@@ -1054,17 +1054,15 @@ fn apply_yaml_edit(
     Ok(document)
 }
 
-fn save_document_at(
+/// Serialize the staged edit and check the exact runtime view independently
+/// from the filesystem persistence step.
+fn render_config_document(
     path: &Path,
     root: &toml::Table,
     original_yaml: Option<serde_yaml::Value>,
     key: &str,
     validated: &LeIndexConfig,
-) -> Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
+) -> Result<String> {
     let is_toml = path.extension().and_then(|ext| ext.to_str()) == Some("toml");
     let rendered = if is_toml {
         toml::to_string_pretty(root).context("failed to serialize the edited document")?
@@ -1079,11 +1077,28 @@ fn save_document_at(
         // used by the TOML validation view. Verify the exact bytes that
         // will be persisted still decode to the already-validated candidate
         // (including the existing dangling-reference repair exception).
-        let persisted: LeIndexConfig = serde_yaml::from_str(&rendered)
-            .map_err(|e| anyhow::anyhow!("'{key}' would leave the YAML config invalid: {e}"))?;
+        let persisted: LeIndexConfig = serde_yaml::from_str(&rendered).map_err(|e| {
+            anyhow::anyhow!("refusing to save '{key}': the resulting YAML config is invalid: {e}")
+        })?;
         if &persisted != validated {
             bail!("'{key}' would change the validated configuration when saved as YAML");
         }
+    }
+    Ok(rendered)
+}
+
+/// Persist only an already checked document via an atomic replacement.
+fn save_document_at(
+    path: &Path,
+    root: &toml::Table,
+    original_yaml: Option<serde_yaml::Value>,
+    key: &str,
+    validated: &LeIndexConfig,
+) -> Result<PathBuf> {
+    let rendered = render_config_document(path, root, original_yaml, key, validated)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
         .with_context(|| format!("failed to create a temp file next to {}", path.display()))?;
