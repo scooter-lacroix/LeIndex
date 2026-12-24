@@ -1078,6 +1078,28 @@ fn test_yaml_set_replaces_null_parent_and_preserves_other_nulls() {
 }
 
 #[test]
+fn test_yaml_unrelated_edits_reject_invalid_rendered_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_yaml_config(
+        &dir,
+        "search:\n  neural_weight: null\nmcp:\n  prewarm: full\n",
+    );
+    let before = std::fs::read(&path).unwrap();
+    assert!(LeIndexConfig::load_from_path(&path).is_err());
+
+    assert!(apply_set_at(&path, "mcp.prewarm", "\"off\"").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(apply_unset_at(&path, "mcp.prewarm").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A targeted edit can repair the invalid field without rewriting unrelated settings.
+    apply_set_at(&path, "search.neural_weight", "0.4").unwrap();
+    let config = LeIndexConfig::load_from_path(&path).unwrap();
+    assert_eq!(config.search.neural_weight, 0.4);
+    assert_eq!(config.mcp.prewarm, "full");
+}
+
+#[test]
 fn test_set_on_empty_yaml_file_starts_from_defaults() {
     // An empty (or all-null) YAML file loads as the empty document, not a
     // parse error — matching the TOML path's empty-file behavior.

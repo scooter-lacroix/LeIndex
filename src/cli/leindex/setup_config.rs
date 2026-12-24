@@ -814,7 +814,7 @@ fn commit_table_at(
             return Err(scrubbed.into());
         }
     }
-    save_document_at(path, root, original_yaml, key)
+    save_document_at(path, root, original_yaml, key, &config)
 }
 
 /// Validate `config` with the given dangling references blanked out, so a
@@ -1059,12 +1059,14 @@ fn save_document_at(
     root: &toml::Table,
     original_yaml: Option<serde_yaml::Value>,
     key: &str,
+    validated: &LeIndexConfig,
 ) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let rendered = if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+    let is_toml = path.extension().and_then(|ext| ext.to_str()) == Some("toml");
+    let rendered = if is_toml {
         toml::to_string_pretty(root).context("failed to serialize the edited document")?
     } else if let Some(original) = original_yaml {
         let edited = apply_yaml_edit(original, root, key)?;
@@ -1072,6 +1074,17 @@ fn save_document_at(
     } else {
         serde_yaml::to_string(root).context("failed to serialize the edited document")?
     };
+    if !is_toml {
+        // The runtime reads YAML directly, without the null normalization
+        // used by the TOML validation view. Verify the exact bytes that
+        // will be persisted still decode to the already-validated candidate
+        // (including the existing dangling-reference repair exception).
+        let persisted: LeIndexConfig = serde_yaml::from_str(&rendered)
+            .map_err(|e| anyhow::anyhow!("'{key}' would leave the YAML config invalid: {e}"))?;
+        if &persisted != validated {
+            bail!("'{key}' would change the validated configuration when saved as YAML");
+        }
+    }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
         .with_context(|| format!("failed to create a temp file next to {}", path.display()))?;
     temp.write_all(rendered.as_bytes())
