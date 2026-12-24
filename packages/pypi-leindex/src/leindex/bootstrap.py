@@ -72,8 +72,7 @@ class InstallTarget:
     cargo_bin: Path
     cargo_binary: Path
     leindex_binary: Path
-    # VAL-PYPI-008: the worker binary is a separate package with its own
-    # install target. Both live under the same ``$CARGO_HOME/bin`` directory.
+    # Compatibility field: the integrated worker re-execs the main binary.
     embed_binary: Path
 
 
@@ -165,8 +164,7 @@ def resolve_target() -> InstallTarget:
     cargo_bin = cargo_home / "bin"
     cargo_binary = cargo_bin / binary_name("cargo")
     leindex_binary = cargo_bin / binary_name("leindex")
-    # Single binary: no separate worker path (kept None-compatible for
-    # InstallTarget consumers that still reference the field).
+    # The legacy worker-path field aliases the main binary; no separate install.
     embed_binary = cargo_bin / binary_name("leindex")
     return InstallTarget(
         cargo_home=cargo_home,
@@ -193,11 +191,8 @@ def ensure_leindex_installed(*, interactive: bool) -> tuple[Path, bool]:
     installed_version = read_installed_version(target.leindex_binary)
 
     if installed_version and version_at_least(installed_version, wanted_version):
-        # VAL-PYPI-008: opportunistically ensure the worker binary exists even
-        # when the main binary is current (an older partial bootstrap may have
-        # installed only the main binary). We do not block the everyday path on
-        # a missing worker; it is only required for neural search, and setup
-        # will surface a clear message if it is absent.
+        # Keep the compatibility hook for callers; the worker re-execs this
+        # same binary and no separate worker package is installed.
         ensure_worker_present(target, interactive=interactive)
         return target.leindex_binary, False
 

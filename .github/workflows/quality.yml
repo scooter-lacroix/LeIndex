@@ -104,6 +104,22 @@ jobs:
           name: jscpd-report
           path: ./jscpd-report/
 
+  # No credentials or registry writes: validate the exact PyPI release-state contract.
+  release-state-fixtures:
+    name: Release state fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python scripts/pypi_release_state_test.py
+      - name: PyPI bootstrap fixtures
+        working-directory: packages/pypi-leindex
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests
+
   # ── Cyclomatic complexity monitoring via lizard ────────────────────
   # Runs lizard to analyze cyclomatic complexity across all Rust source.
   # Fails if any function exceeds CCN of 15.
@@ -112,7 +128,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install lizard

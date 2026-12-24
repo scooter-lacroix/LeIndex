@@ -14,6 +14,21 @@ All notable changes to the LeIndex project are documented in this file.
   timed calls succeed; introduce real edits after indexing for the search cases.
   The latency, hydration, and memory limits are unchanged.
 
+### Dependency and release integration
+
+- Refresh TOML, BLAKE3, tokenizers (including tokbench), clap, rand test
+  tooling, dirs and dialoguer against the current lockfile. Resolve the Tokio
+  runtime and test-helper updates without adding a second WebSocket stack.
+- Preserve explicit nulls in unrelated YAML settings while validating targeted
+  config edits against the typed runtime schema.
+- Preserve the working bincode 1.3.3 cache codec: bincode 3.0.0 intentionally
+  fails compilation. Do not restore libsql, which was removed from the runtime;
+  the compatibility feature remains available without the retired dependency.
+- Refresh the CI artifact, Python, Pages, secret-scanning and GitHub release
+  actions. Require complete platform bundles and verify release identity and
+  exact public crate/PyPI availability; missing credentials or registry errors
+  are not successful publication.
+
 ### Text-search index upgrade on Unix
 
 Unix (including WSL) rebuilds its derived text-search index as version 5 at

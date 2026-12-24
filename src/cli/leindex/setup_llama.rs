@@ -42,7 +42,7 @@ pub(super) fn configure_binary(existing: &str) -> Result<String, SetupError> {
     managed_platform()?;
     let choice = Select::new()
         .with_prompt("llama-server runtime")
-        .items(&[
+        .items([
             "Use an explicit binary or directory",
             "Download official CPU runtime",
             "Download official Vulkan runtime",

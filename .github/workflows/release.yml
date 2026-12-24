@@ -13,6 +13,7 @@ on:
       - 'install.sh'
       - 'docs/**'
       - '.github/workflows/release.yml'
+      - 'scripts/pypi-release-state.py'
 
 permissions:
   contents: write
@@ -86,6 +87,8 @@ jobs:
         id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VERSION=$(grep '^version =' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -125,18 +128,27 @@ jobs:
           if npm view "@leindex/mcp@${VERSION}" version 2>/dev/null; then
             echo "npm: v${VERSION} already published"
             echo "needs_npm=false" >> "$GITHUB_OUTPUT"
-          else
+          elif [ -n "$NPM_TOKEN" ]; then
             echo "npm: v${VERSION} not yet published"
             echo "needs_npm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "npm: optional publication not configured"
+            echo "needs_npm=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # ── Check PyPI ──
-          if pip install "leindex==${VERSION}" --dry-run 2>&1 | grep -q "Would install"; then
-            echo "PyPI: v${VERSION} already published"
+          # The exact registry record, not pip's resolver output, establishes publication.
+          PYPI_STATUS=$(python3 scripts/pypi-release-state.py "$VERSION") || exit 1
+          if [ "$PYPI_STATUS" = "present" ]; then
             echo "needs_pypi=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "PyPI: v${VERSION} not yet published"
+          elif [ "$PYPI_STATUS" = "absent" ]; then
+            if [ -z "$PYPI_TOKEN" ]; then
+              echo "::error::PYPI_TOKEN is required to publish this new version"
+              exit 1
+            fi
             echo "needs_pypi=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unexpected PyPI status"
+            exit 1
           fi
 
           # ── Check GitHub Release ──
@@ -158,7 +170,7 @@ jobs:
             echo "At least one surface needs publishing — build required"
           else
             echo "needs_build=false" >> "$GITHUB_OUTPUT"
-            echo "All surfaces already published at v${VERSION}"
+            echo "All required and configured surfaces already published at v${VERSION}"
           fi
 
   # ── Lint & test gate (runs before the platform matrix) ──────────────
@@ -289,7 +301,7 @@ jobs:
       # tooling, and the model file's expected ABI. Pinned == reproducible
       # bundles regardless of upstream point releases.
       - name: Set up Python (for ORT wheel extraction)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -680,7 +692,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           pattern: bundle-*
@@ -689,8 +701,27 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: release-artifacts
         run: |
+          set -euo pipefail
+          VERSION="${{ needs.detect.outputs.version }}"
+          expected=(
+            "leindex-$VERSION-linux-x86_64.tar.gz"
+            "leindex-$VERSION-linux-aarch64.tar.gz"
+            "leindex-$VERSION-macos-aarch64.tar.gz"
+            "leindex-$VERSION-windows-x86_64.zip"
+          )
           shopt -s nullglob
-          sha256sum leindex-*.tar.gz leindex-*.zip > ../SHA256SUMS
+          actual=(leindex-*.tar.gz leindex-*.zip)
+          if [[ ${#actual[@]} -ne ${#expected[@]} ]]; then
+            echo "::error::Unexpected release bundle inventory"
+            exit 1
+          fi
+          for archive in "${expected[@]}"; do
+            if [[ ! -f "$archive" || ! -s "$archive" ]]; then
+              echo "::error::Missing or empty release bundle $archive"
+              exit 1
+            fi
+          done
+          sha256sum "${expected[@]}" > ../SHA256SUMS
           cat ../SHA256SUMS
 
       # The release body is built from three sources, in this order:
@@ -760,8 +791,25 @@ jobs:
           rm -f "$CURATED"
           wc -l "$BODY"
 
+      - name: Verify existing release identity before uploading
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ needs.detect.outputs.version }}"
+          git fetch --tags
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          elif RELEASE=$(gh release view "$TAG" --json isDraft,targetCommitish 2>/dev/null); then
+            if [[ "$(jq -r .isDraft <<< "$RELEASE")" != true ||
+                  "$(jq -r .targetCommitish <<< "$RELEASE")" != "$GITHUB_SHA" ]]; then
+              echo "::error::Existing release does not identify this exact build"
+              exit 1
+            fi
+          fi
+
       - name: Create GitHub Release (draft)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.detect.outputs.version }}
           target_commitish: ${{ github.sha }}
@@ -769,6 +817,7 @@ jobs:
           body_path: release-body.md
           draft: true
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             release-artifacts/leindex-*.tar.gz
             release-artifacts/leindex-*.zip
@@ -846,8 +895,8 @@ jobs:
   # `crates-io` (already published) still reaches the wait loop below.
   crates-index-ready:
     name: crates.io index ready
-    needs: [detect, crates-io]
-    if: always() && needs.detect.outputs.needs_build == 'true' && !(needs['crates-io'].result == 'failure')
+    needs: [detect, github-release, crates-io]
+    if: always() && needs.detect.outputs.needs_build == 'true' && needs['github-release'].result == 'success' && (needs['crates-io'].result == 'success' || (needs['crates-io'].result == 'skipped' && needs.detect.outputs.needs_crates == 'false'))
     runs-on: ubuntu-latest
     steps:
       - name: Wait for leindex ${{ needs.detect.outputs.version }} in the crates.io index
@@ -892,7 +941,7 @@ jobs:
   undraft-release:
     name: Undraft GitHub Release
     needs: [detect, github-release, crates-index-ready]
-    if: always() && needs['crates-index-ready'].result == 'success'
+    if: always() && needs['github-release'].result == 'success' && needs['crates-index-ready'].result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -902,30 +951,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ needs.detect.outputs.version }}"
-          RELEASE_SHA=$(gh release view "v${VERSION}" --json targetCommitish --jq '.targetCommitish' 2>/dev/null || echo "")
-          BRANCH_HEAD_SHA=$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | awk '{print $1}')
-          if [ -z "$RELEASE_SHA" ]; then
-            echo "::warning::Release v${VERSION} has no targetCommitish (or did not resolve); skipping SHA verification."
-          elif [ "$RELEASE_SHA" != "$BRANCH_HEAD_SHA" ]; then
-            echo "::warning::Release SHA ($RELEASE_SHA) != ${GITHUB_REF_NAME} HEAD ($BRANCH_HEAD_SHA)"
-            echo "New commits landed during release — proceeding with undraft anyway."
+          set -euo pipefail
+          TAG="v${{ needs.detect.outputs.version }}"
+          git fetch --tags
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
           else
-            echo "SHA verified: $BRANCH_HEAD_SHA"
+            RELEASE=$(gh release view "$TAG" --json isDraft,targetCommitish)
+            test "$(jq -r .isDraft <<< "$RELEASE")" = true
+            test "$(jq -r .targetCommitish <<< "$RELEASE")" = "$GITHUB_SHA"
           fi
+          echo "Release identity verified for $GITHUB_SHA"
       - name: Publish draft release (undraft)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${{ needs.detect.outputs.version }}"
-          # Fail clearly if the release was never created (e.g. github-release
-          # failed or skipped) instead of masking a missing release as a draft
-          # and then confusingly failing on `gh release edit`. (Kilo release.yml
-          # CRITICAL + WARNING.) Note: we intentionally do NOT gate this job's
-          # `if:` on github-release.result == 'success' — github-release is
-          # itself gated on need_build == 'true', so it skips in the legitimate
-          # "already-published-but-still-draft" recovery case, where this job
-          # MUST still run to undraft the existing release.
+          # Fail clearly if the draft upload did not create the expected release.
+          # Same-revision draft recovery is rebuilt and identity-checked first.
           if ! gh release view "v${VERSION}" --json isDraft >/dev/null 2>&1; then
             echo "::error::Release v${VERSION} does not exist (github-release did not create it); cannot undraft."
             exit 1
@@ -938,6 +981,8 @@ jobs:
           else
             echo "Release v${VERSION} is already non-draft; nothing to undraft."
           fi
+          git fetch --tags
+          test "$(git rev-parse "refs/tags/v${VERSION}^{commit}")" = "$GITHUB_SHA"
 
   # ── Publish npm package (optional — skips if NPM_TOKEN not set) ─────
   # Encoded job-graph node: undraft-release → publish-npm. Runs AFTER the
@@ -1017,14 +1062,15 @@ jobs:
         run: |
           if [ -z "$PYPI_TOKEN" ]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::PYPI_TOKEN not set — skipping PyPI publish"
+            echo "::error::PYPI_TOKEN not set — required PyPI publish cannot proceed"
+            exit 1
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Setup Python
         if: steps.check_token.outputs.available == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -1051,12 +1097,25 @@ jobs:
         if: steps.check_token.outputs.available == 'true'
         run: |
           PYPI_VER=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          PKG_NAME=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['name'])")
-          if pip install "${PKG_NAME}==${PYPI_VER}" --dry-run 2>&1 | grep -q "Would install"; then
+          PYPI_STATUS=$(python ../../scripts/pypi-release-state.py "$PYPI_VER") || exit 1
+          if [ "$PYPI_STATUS" = "present" ]; then
             echo "Version ${PYPI_VER} already on PyPI — skipping upload"
-          else
+          elif [ "$PYPI_STATUS" = "absent" ]; then
+            twine check dist/*
             twine upload dist/* --non-interactive
+          else
+            echo "::error::Unexpected PyPI status"
+            exit 1
           fi
+          # Verify public registry visibility, allowing bounded propagation time.
+          for attempt in $(seq 1 15); do
+            if [ "$(python ../../scripts/pypi-release-state.py "$PYPI_VER")" = "present" ]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::PyPI version ${PYPI_VER} not verified"
+          exit 1
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
@@ -1088,9 +1147,9 @@ jobs:
 
           if [ "$NEEDS_BUILD" = "false" ] && [ "$NEEDS_CRATES" = "false" ] && [ "$NEEDS_NPM" = "false" ] && [ "$NEEDS_PYPI" = "false" ]; then
             echo "all_published=true" >> "$GITHUB_OUTPUT"
-            echo "## ✅ All surfaces already at v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+            echo "## ✅ All required and configured surfaces already at v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "No publishing needed — all registries and GitHub Release are up to date." >> "$GITHUB_STEP_SUMMARY"
+            echo "No publishing needed — required and configured registries and GitHub Release are up to date." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "all_published=false" >> "$GITHUB_OUTPUT"
           fi
@@ -1105,6 +1164,25 @@ jobs:
             exit 1
           fi
           echo "Exact crates.io sparse-index readiness gate succeeded"
+
+      - name: Verify required public surfaces
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$VERSION"
+          test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = false
+          git fetch --tags
+          RELEASE_SHA=$(git rev-parse "refs/tags/v$VERSION^{commit}")
+          if [ "${{ needs.detect.outputs.needs_build }}" = true ]; then
+            test "$RELEASE_SHA" = "$GITHUB_SHA"
+          else
+            echo "Already-published v$VERSION points to $RELEASE_SHA (no new release)."
+          fi
+          test "$(python3 scripts/pypi-release-state.py "$VERSION")" = present
+          curl --fail --silent --show-error --location --retry 3             https://index.crates.io/le/in/leindex |
+            python3 -c 'import json, os, sys; wanted=os.environ["VERSION"]; sys.exit(0 if any((x := json.loads(line)).get("vers") == wanted and not x.get("yanked", False) for line in sys.stdin if line.strip()) else 1)'
 
       - name: Print summary
         if: steps.check_all.outputs.all_published != 'true'
@@ -1123,7 +1201,7 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Registry notes" >> "$GITHUB_STEP_SUMMARY"
           echo "- **crates.io**: One published crate (leindex) ships both binaries (required)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **PyPI**: Thin Python wrapper that bootstraps cargo install (optional — needs PYPI_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **PyPI**: Thin Python wrapper that bootstraps cargo install (required for new version — needs PYPI_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **npm**: Binary wrapper with GH Release download (optional — needs NPM_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Bundle topology" >> "$GITHUB_STEP_SUMMARY"
@@ -1133,7 +1211,7 @@ jobs:
   badge:
     name: Update version badge
     needs: [detect, summary]
-    if: always() && needs.detect.outputs.version != ''
+    if: always() && needs.summary.result == 'success' && needs.detect.outputs.version != ''
     runs-on: ubuntu-latest
     steps:
       - name: Generate version badge SVG

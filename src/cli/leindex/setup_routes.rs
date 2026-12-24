@@ -1534,7 +1534,7 @@ fn prompt_key_env(route: &mut ExternalRoute) -> Result<(), SetupError> {
     };
     let selection = Select::new()
         .with_prompt("Embeddings API key")
-        .items(&items)
+        .items(items)
         .default(default)
         .interact()
         .map_err(|e| SetupError::Interactive(e.to_string()))?;
