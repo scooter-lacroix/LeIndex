@@ -14,6 +14,10 @@ on:
       - 'docs/**'
       - '.github/workflows/release.yml'
       - 'scripts/pypi-release-state.py'
+      - 'scripts/npm_release_state.py'
+      - 'scripts/npm_recovery.py'
+      - 'scripts/npm_recovery_test.py'
+      - 'scripts/github_release_state.py'
 
 permissions:
   contents: write
@@ -37,6 +41,8 @@ jobs:
       needs_build: ${{ steps.ver.outputs.needs_build }}
       needs_crates: ${{ steps.ver.outputs.needs_crates }}
       needs_npm: ${{ steps.ver.outputs.needs_npm }}
+      npm_mode: ${{ steps.ver.outputs.npm_mode }}
+      npm_status: ${{ steps.ver.outputs.npm_status }}
       needs_pypi: ${{ steps.ver.outputs.needs_pypi }}
     steps:
       - uses: actions/checkout@v4
@@ -83,12 +89,16 @@ jobs:
             exit 1
           fi
 
+      - name: Verify npm publication planning controls
+        run: python3 -B scripts/npm_recovery_test.py
+
       - name: Extract version and check per-surface publish status
         id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_MODE: ${{ vars.LEINDEX_NPM_PUBLISH_MODE }}
+          NPM_TOKEN: ${{ vars.LEINDEX_NPM_PUBLISH_MODE != 'oidc' && vars.LEINDEX_NPM_PUBLISH_MODE != 'disabled' && secrets.NPM_TOKEN || '' }}
         run: |
           VERSION=$(grep '^version =' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -124,17 +134,9 @@ jobs:
           fi
           rm -f "$CRATE_RESPONSE"
 
-          # ── Check npm ──
-          if npm view "@leindex/mcp@${VERSION}" version 2>/dev/null; then
-            echo "npm: v${VERSION} already published"
-            echo "needs_npm=false" >> "$GITHUB_OUTPUT"
-          elif [ -n "$NPM_TOKEN" ]; then
-            echo "npm: v${VERSION} not yet published"
-            echo "needs_npm=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "npm: optional publication not configured"
-            echo "needs_npm=false" >> "$GITHUB_OUTPUT"
-          fi
+          # Exact public registry evidence, not a failed npm view command. An
+          # unverified optional registry never forces a new native release.
+          NPM_STATE=$(python3 scripts/npm_release_state.py "$VERSION") || NPM_STATE=unknown
 
           # The exact registry record, not pip's resolver output, establishes publication.
           PYPI_STATUS=$(python3 scripts/pypi-release-state.py "$VERSION") || exit 1
@@ -152,25 +154,40 @@ jobs:
           fi
 
           # ── Check GitHub Release ──
+          RELEASE_EVIDENCE=$(python3 -B scripts/github_release_state.py "$VERSION" "$GITHUB_SHA") || exit 1
+          RELEASE_STATE=$(jq -r .state <<< "$RELEASE_EVIDENCE")
+          RELEASE_TAG_COMMIT=$(jq -r '.tag_commit // empty' <<< "$RELEASE_EVIDENCE")
           RELEASE_EXISTS=false
-          if gh release view "v${VERSION}" --json isDraft --jq '.isDraft' 2>/dev/null | grep -q false; then
-            echo "GitHub Release: v${VERSION} already published (non-draft)"
-            RELEASE_EXISTS=true
-          else
-            echo "GitHub Release: v${VERSION} not yet published or still draft"
-          fi
+          case "$RELEASE_STATE" in
+            public) RELEASE_EXISTS=true ;;
+            draft|missing) ;;
+            *) echo "::error::Unverified GitHub release state"; exit 1 ;;
+          esac
+          echo "GitHub Release v${VERSION}: $RELEASE_STATE (peeled tag: ${RELEASE_TAG_COMMIT:-absent})"
 
           # ── Determine needs_build ──
           NEEDS_CRATES=$(grep '^needs_crates=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
-          NEEDS_NPM=$(grep '^needs_npm=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
           NEEDS_PYPI=$(grep '^needs_pypi=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          HAS_NPM_TOKEN=false
+          if [ -n "$NPM_TOKEN" ]; then HAS_NPM_TOKEN=true; fi
+          NPM_PLAN=$(python3 scripts/npm_release_state.py plan "$NPM_MODE" "$HAS_NPM_TOKEN" "$NPM_STATE" "$RELEASE_EXISTS" "$NEEDS_CRATES" "$NEEDS_PYPI") || exit 1
+          NEEDS_NPM=$(jq -r .needs_npm <<< "$NPM_PLAN")
+          echo "needs_npm=$NEEDS_NPM" >> "$GITHUB_OUTPUT"
+          echo "npm_mode=$(jq -r .mode <<< "$NPM_PLAN")" >> "$GITHUB_OUTPUT"
+          NPM_STATUS=$(jq -r .status <<< "$NPM_PLAN")
+          echo "npm_status=$NPM_STATUS" >> "$GITHUB_OUTPUT"
+          echo "npm disposition: $NPM_STATUS"
+          if [ "$NPM_STATUS" = recovery-required ]; then
+            echo "::warning::Existing public release has no matching npm package; use npm-recovery.yml for exact tagged-source recovery, not a native rebuild."
+          fi
 
           if [ "$NEEDS_CRATES" = "true" ] || [ "$NEEDS_NPM" = "true" ] || [ "$NEEDS_PYPI" = "true" ] || [ "$RELEASE_EXISTS" = "false" ]; then
+            python3 -B scripts/github_release_state.py native-build "$RELEASE_TAG_COMMIT" "$GITHUB_SHA" || exit 1
             echo "needs_build=true" >> "$GITHUB_OUTPUT"
             echo "At least one surface needs publishing — build required"
           else
             echo "needs_build=false" >> "$GITHUB_OUTPUT"
-            echo "All required and configured surfaces already published at v${VERSION}"
+            echo "No native rebuild required at v${VERSION}; npm disposition: $NPM_STATUS"
           fi
 
   # ── Lint & test gate (runs before the platform matrix) ──────────────
@@ -796,17 +813,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="v${{ needs.detect.outputs.version }}"
+          VERSION="${{ needs.detect.outputs.version }}"
           git fetch --tags
-          if git show-ref --verify --quiet "refs/tags/$TAG"; then
-            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
-          elif RELEASE=$(gh release view "$TAG" --json isDraft,targetCommitish 2>/dev/null); then
-            if [[ "$(jq -r .isDraft <<< "$RELEASE")" != true ||
-                  "$(jq -r .targetCommitish <<< "$RELEASE")" != "$GITHUB_SHA" ]]; then
-              echo "::error::Existing release does not identify this exact build"
-              exit 1
-            fi
-          fi
+          EVIDENCE=$(python3 -B scripts/github_release_state.py "$VERSION" "$GITHUB_SHA")
+          TAG_COMMIT=$(jq -r '.tag_commit // empty' <<< "$EVIDENCE")
+          if [ -n "$TAG_COMMIT" ]; then test "$TAG_COMMIT" = "$GITHUB_SHA"; fi
 
       - name: Create GitHub Release (draft)
         uses: softprops/action-gh-release@v3
@@ -984,63 +995,76 @@ jobs:
           git fetch --tags
           test "$(git rev-parse "refs/tags/v${VERSION}^{commit}")" = "$GITHUB_SHA"
 
-  # ── Publish npm package (optional — skips if NPM_TOKEN not set) ─────
-  # Encoded job-graph node: undraft-release → publish-npm. Runs AFTER the
-  # release is undrafted (public) so the published package's install.js
-  # never resolves to private draft assets on a rerun.
+  # ── Publish npm package (optional; explicit OIDC or legacy token) ─────
+  # Only new native release work enters here. A public existing release with
+  # an absent npm version uses the separate manually reviewed recovery path.
   npm:
     name: Publish npm
     needs: [detect, undraft-release]
     if: always() && needs['undraft-release'].result == 'success' && needs.detect.outputs.needs_npm == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: leindex-npm-publish
+      cancel-in-progress: false
     defaults:
       run:
         working-directory: packages/npm-leindex-mcp
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check NPM_TOKEN availability
-        id: check_token
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NPM_TOKEN" ]; then
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::NPM_TOKEN not set - skipping npm publish"
-          else
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup Node.js
-        if: steps.check_token.outputs.available == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Verify version parity
-        if: steps.check_token.outputs.available == 'true'
+      - name: Verify exact package and public registry disposition
+        id: npm_state
         run: |
+          set -euo pipefail
           CARGO_VERSION=$(grep '^version =' ../../Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           NPM_VERSION=$(node -p "require('./package.json').version")
-          if [ "$CARGO_VERSION" != "$NPM_VERSION" ]; then
-            echo "::error::Version mismatch: Cargo.toml=$CARGO_VERSION, package.json=$NPM_VERSION"
-            exit 1
-          fi
-          echo "Versions match: v${CARGO_VERSION}"
+          test "$(node -p "require('./package.json').name")" = '@leindex/mcp'
+          test "$CARGO_VERSION" = "$NPM_VERSION"
+          STATE=$(python3 ../../scripts/npm_release_state.py "$NPM_VERSION")
+          case "$STATE" in
+            present) echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            absent) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::npm latest is newer; refusing to move it backwards"; exit 1 ;;
+          esac
 
-      - name: Publish to npm
-        if: steps.check_token.outputs.available == 'true'
+      - name: Publish to npm with trusted publishing
+        if: steps.npm_state.outputs.publish == 'true' && needs.detect.outputs.npm_mode == 'oidc'
         run: |
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VER=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VER}" version 2>/dev/null | grep -q "${PKG_VER}"; then
-            echo "Version ${PKG_VER} already published to npm — skipping"
-          else
-            npm publish --access public
-          fi
+          set -euo pipefail
+          npm --version | python3 -c 'import sys; v=tuple(map(int,sys.stdin.read().strip().split("."))); assert v >= (11,5,1)'
+          npm publish --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+
+      - name: Publish to npm with legacy token
+        if: steps.npm_state.outputs.publish == 'true' && needs.detect.outputs.npm_mode == 'token'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN" || { echo "::error::Configured npm token is unavailable"; exit 1; }
+          npm publish --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+
+      - name: Confirm exact public npm version (read only)
+        if: steps.npm_state.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          for attempt in 1 2 3 4 5 6; do
+            if [ "$(python3 ../../scripts/npm_release_state.py "$VERSION" || true)" = present ]; then exit 0; fi
+            if [ "$attempt" != 6 ]; then sleep 5; fi
+          done
+          echo "::error::Public npm version not yet verified; do not retry publishing automatically."
+          exit 1
 
   # ── Publish PyPI package (thin wrapper — installs binary via cargo) ──
   # Encoded job-graph node: undraft-release → publish-pypi (parallel with npm).
@@ -1147,9 +1171,11 @@ jobs:
 
           if [ "$NEEDS_BUILD" = "false" ] && [ "$NEEDS_CRATES" = "false" ] && [ "$NEEDS_NPM" = "false" ] && [ "$NEEDS_PYPI" = "false" ]; then
             echo "all_published=true" >> "$GITHUB_OUTPUT"
-            echo "## ✅ All required and configured surfaces already at v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "No publishing needed — required and configured registries and GitHub Release are up to date." >> "$GITHUB_STEP_SUMMARY"
+            echo "## Required native, Cargo and PyPI surfaces at v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+            echo "npm planning disposition: ${{ needs.detect.outputs.npm_status }}" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${{ needs.detect.outputs.npm_status }}" = recovery-required ]; then
+              echo "Matching npm wrapper absent; review npm-recovery.yml. No native rebuild or publication attempted." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "all_published=false" >> "$GITHUB_OUTPUT"
           fi
@@ -1202,7 +1228,7 @@ jobs:
           echo "### Registry notes" >> "$GITHUB_STEP_SUMMARY"
           echo "- **crates.io**: One published crate (leindex) ships both binaries (required)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **PyPI**: Thin Python wrapper that bootstraps cargo install (required for new version — needs PYPI_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **npm**: Binary wrapper with GH Release download (optional — needs NPM_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **npm**: Binary wrapper with GH Release download (optional — explicit OIDC or legacy token; planning disposition: ${{ needs.detect.outputs.npm_status }})" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Bundle topology" >> "$GITHUB_STEP_SUMMARY"
           echo "Each platform archive includes \`leindex\` (ONNX worker via the hidden re-exec mode), \`leindexd\` (Unix only — the shared per-user daemon; copy it next to \`leindex\`), and ONNX Runtime libraries. Models are provisioned by \`leindex setup\`." >> "$GITHUB_STEP_SUMMARY"
