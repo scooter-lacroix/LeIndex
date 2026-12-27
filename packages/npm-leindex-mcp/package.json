@@ -1,16 +1,15 @@
 {
   "name": "@leindex/mcp",
-  "version": "2.2.1",
-  "description": "LeIndex MCP Server - Semantic code search for AI tools (auto-installing binary wrapper)",
-  "private": false,
+  "version": "2.2.2-rc.0",
+  "description": "LeIndex MCP Server - Semantic code search for AI tools",
+  "private": true,
   "main": "index.js",
   "bin": {
     "leindex-mcp": "bin/mcp-wrapper.js"
   },
   "scripts": {
-    "postinstall": "node install.js",
     "setup": "node bin/setup-wrapper.js",
-    "test": "node test.js"
+    "test": "node test.js && node test-native-runtime.js"
   },
   "keywords": [
     "mcp",
@@ -47,11 +46,18 @@
   ],
   "files": [
     "index.js",
-    "install.js",
+    "native-runtime.js",
+    "native-lock.json",
     "bin/mcp-wrapper.js",
     "bin/setup-wrapper.js",
     "README.md",
     "LICENSE"
   ],
-  "devDependencies": {}
+  "devDependencies": {},
+  "optionalDependencies": {
+    "@leindex/mcp-linux-x64-gnu": "2.2.2-rc.0",
+    "@leindex/mcp-linux-arm64-gnu": "2.2.2-rc.0",
+    "@leindex/mcp-darwin-arm64": "2.2.2-rc.0",
+    "@leindex/mcp-win32-x64": "2.2.2-rc.0"
+  }
 }

@@ -1,0 +1,229 @@
+{
+  "native_lock": {
+    "bytes": 3732,
+    "sha256": "6f507601313b072f2a63c94b4464b094e1006bfb64c5184c9c2a6d1b1f317376"
+  },
+  "release_tag": "v2.2.1",
+  "schema": "leindex-v2.2.1-wheel-notice-provenance/v1",
+  "source_commit": "d49fa5e094f138a6e332ae6f1b704b5a5f87617b",
+  "source_license": {
+    "bytes": 1072,
+    "git_blob": "966aa5f8cd68dba1473bcc631c288a9adfade4e5",
+    "path": "LICENSE",
+    "sha256": "b67db3fb682051bb9642448312dc070cbc44a56b662a364d85db1d67ce6bafe3"
+  },
+  "source_tree": "066d5808c88c7b6118214ac57095a83b989ebeb2",
+  "targets": {
+    "darwin-arm64": {
+      "archive_sha256": "4ee489a3acf039bd2c130e02f7af35bfac801c3650deb1a401e3ef306332032a",
+      "library_members": {
+        "lib/libonnxruntime.dylib": {
+          "bytes": 28369192,
+          "member": "onnxruntime/capi/libonnxruntime.1.25.0.dylib",
+          "sha256": "bafe7d3f3fa8e31195501e5694e73ef240708d5df039feb272b8d506d2783a74"
+        }
+      },
+      "notice_files": {
+        "onnxruntime/LICENSE": {
+          "bytes": 1073,
+          "destination": "licenses/onnxruntime/LICENSE",
+          "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+        },
+        "onnxruntime/ThirdPartyNotices.txt": {
+          "bytes": 325054,
+          "destination": "licenses/onnxruntime/ThirdPartyNotices.txt",
+          "sha256": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2"
+        }
+      },
+      "record": {
+        "bytes": 35170,
+        "member": "onnxruntime-1.25.0.dist-info/RECORD",
+        "sha256": "183145e3632a9df4c864abf27bfc7848411c84f84fb81a4499607b78f1ba6666"
+      },
+      "wheel": {
+        "filename": "onnxruntime-1.25.0-cp312-cp312-macosx_14_0_arm64.whl",
+        "job_id": 159446561600,
+        "project": "onnxruntime",
+        "sha256": "8ecd3362de3fb496fb3e2d055a95d5acab611cf759a27609c6d99704c9d8f184",
+        "size": 17742518,
+        "url": "https://files.pythonhosted.org/packages/7a/69/f98c6bda4c34ac382b70c36033a989ceffd1caf5afba47bd2ef26535850f/onnxruntime-1.25.0-cp312-cp312-macosx_14_0_arm64.whl",
+        "version": "1.25.0",
+        "yanked": false
+      },
+      "wheel_metadata": {
+        "bytes": 5173,
+        "license_declared": "MIT License",
+        "license_files_declared": [],
+        "member": "onnxruntime-1.25.0.dist-info/METADATA",
+        "name": "onnxruntime",
+        "sha256": "f211d46553af978a11d1518c51be82e28a9ad4c3e5305dc942b1527d05b059f6",
+        "version": "1.25.0"
+      }
+    },
+    "linux-arm64": {
+      "archive_sha256": "6c10e56f4505891ebee09254bab5d294137d465b7f995e6cf5abd84f203ee164",
+      "library_members": {
+        "lib/libonnxruntime.so": {
+          "bytes": 19215360,
+          "member": "onnxruntime/capi/libonnxruntime.so.1.25.0",
+          "sha256": "d47425026b2474e1deb0b8cf22f74cd943539af85873aa3fb8052862445beef3"
+        },
+        "lib/libonnxruntime_providers_shared.so": {
+          "bytes": 198792,
+          "member": "onnxruntime/capi/libonnxruntime_providers_shared.so",
+          "sha256": "3b6be288fbfb7dff8770d08a23defdde18e8f7e0f5a2b344a0e5e238c999ea88"
+        }
+      },
+      "notice_files": {
+        "onnxruntime/LICENSE": {
+          "bytes": 1073,
+          "destination": "licenses/onnxruntime/LICENSE",
+          "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+        },
+        "onnxruntime/ThirdPartyNotices.txt": {
+          "bytes": 325054,
+          "destination": "licenses/onnxruntime/ThirdPartyNotices.txt",
+          "sha256": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2"
+        }
+      },
+      "record": {
+        "bytes": 35308,
+        "member": "onnxruntime-1.25.0.dist-info/RECORD",
+        "sha256": "46d885d134150bd7c67007013c3d14f85d3e161ef55e9e15786eecc4b5f31ac3"
+      },
+      "wheel": {
+        "filename": "onnxruntime-1.25.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+        "job_id": 159446563687,
+        "project": "onnxruntime",
+        "sha256": "9c99238d20bfa80ac68c7b03c2c936d389189ae40997f78a30d151570d7e18bf",
+        "size": 15841110,
+        "url": "https://files.pythonhosted.org/packages/5a/c6/19c5bfbc60396791e975652f982bcff9ff4b27947c8e2bf0064ac5d5727b/onnxruntime-1.25.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+        "version": "1.25.0",
+        "yanked": false
+      },
+      "wheel_metadata": {
+        "bytes": 5173,
+        "license_declared": "MIT License",
+        "license_files_declared": [],
+        "member": "onnxruntime-1.25.0.dist-info/METADATA",
+        "name": "onnxruntime",
+        "sha256": "f211d46553af978a11d1518c51be82e28a9ad4c3e5305dc942b1527d05b059f6",
+        "version": "1.25.0"
+      }
+    },
+    "linux-x64": {
+      "archive_sha256": "7cde151f70acfd261cca7e53c7d801f61fe1f66e36939a29e1c7063089c30395",
+      "library_members": {
+        "lib/libonnxruntime.so": {
+          "bytes": 29555048,
+          "member": "onnxruntime/capi/libonnxruntime.so.1.25.0",
+          "sha256": "54dc6b61ad1c231e78996303b61ec908510627a15a46735511359d6f0b1eab64"
+        },
+        "lib/libonnxruntime_providers_migraphx.so": {
+          "bytes": 561152,
+          "member": "onnxruntime/capi/libonnxruntime_providers_migraphx.so",
+          "sha256": "298bc2474f5e215e9016bb07f600e725a079546d2803bff9ff0e66d56c8dcaa7"
+        },
+        "lib/libonnxruntime_providers_shared.so": {
+          "bytes": 15384,
+          "member": "onnxruntime/capi/libonnxruntime_providers_shared.so",
+          "sha256": "17f7cf47ad0d7b5ac895ae588fd62c7f85a13842588161b6a24c7d480f062be4"
+        }
+      },
+      "notice_files": {
+        "onnxruntime/LICENSE": {
+          "bytes": 1073,
+          "destination": "licenses/onnxruntime/LICENSE",
+          "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+        },
+        "onnxruntime/ThirdPartyNotices.txt": {
+          "bytes": 325054,
+          "destination": "licenses/onnxruntime/ThirdPartyNotices.txt",
+          "sha256": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2"
+        },
+        "onnxruntime_migraphx-1.25.0.dist-info/LICENSE.txt": {
+          "bytes": 1073,
+          "destination": "licenses/onnxruntime/AMD-wheel-dist-info-LICENSE.txt",
+          "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+        }
+      },
+      "record": {
+        "bytes": 35220,
+        "member": "onnxruntime_migraphx-1.25.0.dist-info/RECORD",
+        "sha256": "97121758151e53bf32a0f10038dad9dccf6aab46f6d42b1bc5823119a545397d"
+      },
+      "wheel": {
+        "filename": "onnxruntime_migraphx-1.25.0-cp312-cp312-manylinux_2_34_x86_64.whl",
+        "job_id": 159446564357,
+        "project": "onnxruntime-migraphx",
+        "sha256": "5c1dac156f98a9a20556bbc1e1c69d5ca1f78bad14d4953aa2b3cb2711507166",
+        "size": 21477899,
+        "url": "https://files.pythonhosted.org/packages/1c/0d/21730262547fae9557cb3fc85d891d600158c92399f68e4a760aed59bffc/onnxruntime_migraphx-1.25.0-cp312-cp312-manylinux_2_34_x86_64.whl",
+        "version": "1.25.0",
+        "yanked": false
+      },
+      "wheel_metadata": {
+        "bytes": 4967,
+        "license_declared": "MIT License",
+        "license_files_declared": [
+          "LICENSE.txt"
+        ],
+        "member": "onnxruntime_migraphx-1.25.0.dist-info/METADATA",
+        "name": "onnxruntime-migraphx",
+        "sha256": "7f4dbbdbea31cd5c45ca6a5ea8421b30b3010cde797b3fcb4ac37deea5088cf0",
+        "version": "1.25.0"
+      }
+    },
+    "win32-x64": {
+      "archive_sha256": "fdf1df3f87459c807d9173b966cafc946c66c35dc2325bff584e13841bf18802",
+      "library_members": {
+        "lib/onnxruntime.dll": {
+          "bytes": 16541256,
+          "member": "onnxruntime/capi/onnxruntime.dll",
+          "sha256": "5d86ecb9adda4512ac9f1cdd0048c86b69c87fdcb8058bc56e64028993f9b8ed"
+        },
+        "lib/onnxruntime_providers_shared.dll": {
+          "bytes": 22088,
+          "member": "onnxruntime/capi/onnxruntime_providers_shared.dll",
+          "sha256": "cf7f0302006447abdbdd1c8ebbb6978e8845c448cc6ce9257fd270011ff41012"
+        }
+      },
+      "notice_files": {
+        "onnxruntime/LICENSE": {
+          "bytes": 1094,
+          "destination": "licenses/onnxruntime/LICENSE",
+          "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"
+        },
+        "onnxruntime/ThirdPartyNotices.txt": {
+          "bytes": 331175,
+          "destination": "licenses/onnxruntime/ThirdPartyNotices.txt",
+          "sha256": "fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866"
+        }
+      },
+      "record": {
+        "bytes": 35038,
+        "member": "onnxruntime-1.25.0.dist-info/RECORD",
+        "sha256": "b713b980167d74a1720ff25407431bdbd52f2aa879d2a4a81cdd3a03b0c62a7a"
+      },
+      "wheel": {
+        "filename": "onnxruntime-1.25.0-cp312-cp312-win_amd64.whl",
+        "job_id": 159446563710,
+        "project": "onnxruntime",
+        "sha256": "9596040c1f7d247bbfab5d4db1e7651c790235e48e460c7d445ec81687d5a182",
+        "size": 12872370,
+        "url": "https://files.pythonhosted.org/packages/55/fe/ec98e416bd75063dea1e493661c7c939e18660ee41d6a63d7221e5657f48/onnxruntime-1.25.0-cp312-cp312-win_amd64.whl",
+        "version": "1.25.0",
+        "yanked": false
+      },
+      "wheel_metadata": {
+        "bytes": 5398,
+        "license_declared": "MIT License",
+        "license_files_declared": [],
+        "member": "onnxruntime-1.25.0.dist-info/METADATA",
+        "name": "onnxruntime",
+        "sha256": "7999da0b9e7205ac75fc4d72c0d2d46aa96bdb30387264a555039a0e32432f4d",
+        "version": "1.25.0"
+      }
+    }
+  }
+}

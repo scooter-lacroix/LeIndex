@@ -1,0 +1,97 @@
+{
+  "graph_witness": {
+    "command": "cargo tree --locked --offline -e normal -p leindex --features leindex/onnx --target <exact target> -i <crate@version>",
+    "inputs": "tagged exact source Cargo.toml and Cargo.lock plus three exact workspace manifests; 588 checksum-verified registry inputs; no code built",
+    "scope": "actual target normal dependency selection, not proof of final linker sections"
+  },
+  "missing_exact_notice_text": [
+    {
+      "crate_vcs_commit": "da78e0076c8d1a27488bb7702c8f0ef56e341e0a",
+      "declared": "MIT/Apache-2.0",
+      "evidence": "Exact published archive has no candidate notice member; exact VCS root has no license file. README points to LICENSE-APACHE and LICENSE-MIT that are absent from that tree. No author/copyright or missing text inferred.",
+      "exact_locked_normal_graph_targets": [
+        "linux-x64",
+        "linux-arm64",
+        "darwin-arm64",
+        "win32-x64"
+      ],
+      "name": "anndists",
+      "normal_graph_path": [
+        "leindex@2.2.1",
+        "hnsw_rs@0.3.4",
+        "anndists@0.1.5"
+      ],
+      "readme_blob": "810233b5ec42c64cbea38c835d95e29b022f7da1",
+      "repo": "https://github.com/jean-pierreBoth/anndists",
+      "root_tree": "030f716287bcb58e98f4b2e52cd2b6f27275b04b",
+      "version": "0.1.5"
+    },
+    {
+      "crate_vcs_commit": "eb69c8f55ecc17235f43358c65ec644578554f92",
+      "declared": "MIT",
+      "evidence": "Exact published archive and nontruncated exact recursive Git source tree have no matching license/notice file. Exact README contains no license text. Windows release patches compiler warning flag; do not infer license or source text.",
+      "exact_locked_normal_graph_targets": [
+        "linux-x64",
+        "linux-arm64",
+        "darwin-arm64",
+        "win32-x64"
+      ],
+      "name": "tree-sitter-scss",
+      "normal_graph_path": [
+        "leindex@2.2.1",
+        "tree-sitter-scss@1.0.0"
+      ],
+      "readme_blob": "70edb64a198a0d3633786ca7c2e4a52625f52536",
+      "repo": "https://github.com/tree-sitter-grammars/tree-sitter-scss",
+      "root_tree": "3dcab5e1d014036db9baf772d47b00324b8ae1ab",
+      "version": "1.0.0"
+    }
+  ],
+  "redirect_verified": {
+    "crate_vcs_commit": "a6a297b59bd615589d55f4529313dc2c87e815b8",
+    "current_exact_repo": "https://github.com/tree-sitter-grammars/tree-sitter-glsl",
+    "declared_vcs_repo": "https://github.com/theHamsta/tree-sitter-glsl",
+    "exact_tree": "b035c51443991b1c8dd33306d85818ce23a34daf",
+    "github_redirect_repository_id": 405424618,
+    "license_blob": "9f9389569253be78ee6a4f66b8ae73c3f810cf68",
+    "name": "tree-sitter-glsl",
+    "version": "0.2.0"
+  },
+  "scope": "source-text evidence gaps and required independent decision; no legal conclusion",
+  "upstream_guidance_not_full_notice": [
+    {
+      "crate_vcs_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "evidence": "Exact root LICENSE.md explains selectable licenses and raises the project's own Apple SDK-derived work caveat. It is not a complete standalone license text for this crate. Preserve exact guidance and obtain reviewed applicable text and disposition.",
+      "exact_locked_normal_graph_targets": [
+        "darwin-arm64"
+      ],
+      "guidance_blob": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "name": "objc2-core-foundation",
+      "normal_graph_path": [
+        "leindex@2.2.1",
+        "sysinfo@0.36.1",
+        "objc2-core-foundation@0.3.2"
+      ],
+      "repo": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+      "version": "0.3.2"
+    },
+    {
+      "crate_vcs_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "evidence": "Same exact upstream licensing guidance; a complete standalone license selection/notice remains unreviewed.",
+      "exact_locked_normal_graph_targets": [
+        "darwin-arm64"
+      ],
+      "guidance_blob": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "name": "objc2-io-kit",
+      "normal_graph_path": [
+        "leindex@2.2.1",
+        "sysinfo@0.36.1",
+        "objc2-io-kit@0.3.2"
+      ],
+      "repo": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+      "version": "0.3.2"
+    }
+  ]
+}
