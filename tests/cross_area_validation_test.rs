@@ -60,6 +60,28 @@ fn read_module(rel: &str) -> String {
     text
 }
 
+/// The JS fixture suite exercises the real MCP entry point, including the
+/// actual child's inherited ORT environment. These Rust-only cross-surface
+/// tests guard the production wiring without requiring Node to run cargo test.
+fn npm_hookless_runtime_sources() -> (String, String) {
+    let wrapper = read_file("packages/npm-leindex-mcp/bin/mcp-wrapper.js");
+    let runtime = read_file("packages/npm-leindex-mcp/native-runtime.js");
+    assert!(
+        wrapper.contains("require('../native-runtime.js')")
+            && wrapper.contains("env: runtimeEnvironment(runtime)"),
+        "MCP stdio must use the shared, verified runtime environment"
+    );
+    (wrapper, runtime)
+}
+
+fn npm_runtime_environment_body(runtime: &str) -> &str {
+    runtime
+        .split("function runtimeEnvironment(")
+        .nth(1)
+        .and_then(|body| body.split("function optionalPath(").next())
+        .expect("shared npm runtimeEnvironment helper")
+}
+
 // ============================================================================
 // VAL-CROSS-007 / VAL-CROSS-016:
 // No-ORT TF-IDF fallback works with a clear, consistent, actionable notice.
@@ -252,13 +274,16 @@ mod ort_discovery_priority {
     /// keeps the manual override universally available on the npm surface too.
     #[test]
     fn npm_wrapper_respects_user_ort_dylib_path_override() {
-        let wrapper = read_file("packages/npm-leindex-mcp/bin/mcp-wrapper.js");
-        // The wrapper applies the bundled ORT only when env does not already
-        // have ORT_DYLIB_PATH: `if (bundledOrt && !env.ORT_DYLIB_PATH)`.
+        let (_, runtime) = npm_hookless_runtime_sources();
+        let environment = npm_runtime_environment_body(&runtime);
+        // The wrapper delegates to the same helper the Node suite executes:
+        // a nonempty explicit ORT path wins; an empty/unset one gets the
+        // selected companion's verified bundled path.
         assert!(
-            wrapper.contains("!env.ORT_DYLIB_PATH")
-                || wrapper.contains("!process.env.ORT_DYLIB_PATH"),
-            "npm wrapper must NOT override a user-supplied ORT_DYLIB_PATH"
+            environment.contains("Object.assign({}, source)")
+                && environment.contains("if (runtime.ort && !env.ORT_DYLIB_PATH)")
+                && environment.contains("env.ORT_DYLIB_PATH = runtime.ort"),
+            "shared npm environment must preserve a user-supplied ORT_DYLIB_PATH"
         );
     }
 
@@ -459,30 +484,81 @@ mod version_parity {
         None
     }
 
-    /// VAL-CROSS-014 / VAL-DOCS-005: All published surfaces share the same
-    /// version string, so a user cannot end up with mismatched versions
-    /// across cargo, npm, PyPI, and install.sh.
+    // The private forward packaging candidate has an explicitly reviewed
+    // npm distribution version, not a different LeIndex executable version.
+    // Public version parity remains mandatory unless the release contract is
+    // deliberately revised; do not exempt arbitrary private packages.
+    const FORWARD_NPM_VERSION: &str = "2.2.2-rc.0";
+    const FORWARD_NATIVE_VERSION: &str = "2.2.1";
+    const NATIVE_TARGETS: [(&str, &str); 4] = [
+        ("linux-x64", "@leindex/mcp-linux-x64-gnu"),
+        ("linux-arm64", "@leindex/mcp-linux-arm64-gnu"),
+        ("darwin-arm64", "@leindex/mcp-darwin-arm64"),
+        ("win32-x64", "@leindex/mcp-win32-x64"),
+    ];
+
+    fn npm_version_contract(
+        native_version: &str,
+        npm: &serde_json::Value,
+        lock: &serde_json::Value,
+    ) -> Result<(), String> {
+        let npm_version = npm["version"].as_str().ok_or("npm package version")?;
+        let reviewed_private_forward = npm["private"].as_bool() == Some(true)
+            && npm_version == FORWARD_NPM_VERSION
+            && native_version == FORWARD_NATIVE_VERSION;
+        if npm_version != native_version && !reviewed_private_forward {
+            return Err(format!(
+                "npm version drift: cargo={native_version} npm={npm_version}"
+            ));
+        }
+        if npm["name"].as_str() != Some("@leindex/mcp")
+            || lock["schema"].as_str() != Some("leindex-native-npm/v2")
+            || lock["nativeVersion"].as_str() != Some(native_version)
+            || lock["packageVersion"].as_str() != Some(npm_version)
+        {
+            return Err("npm wrapper identity or native/package version lock mismatch".into());
+        }
+        let dependencies = npm["optionalDependencies"]
+            .as_object()
+            .ok_or("npm native companion dependency map")?;
+        let targets = lock["targets"]
+            .as_object()
+            .ok_or("npm native target lock map")?;
+        if dependencies.len() != NATIVE_TARGETS.len() || targets.len() != NATIVE_TARGETS.len() {
+            return Err("npm native companion/target set mismatch".into());
+        }
+        for (target, companion) in NATIVE_TARGETS {
+            if npm["optionalDependencies"][companion].as_str() != Some(npm_version)
+                || lock["targets"][target]["name"].as_str() != Some(companion)
+            {
+                return Err(format!(
+                    "npm exact companion dependency/target pin mismatch: {target} {companion}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn npm_version_sources() -> (serde_json::Value, serde_json::Value) {
+        let npm = serde_json::from_str(&read_file("packages/npm-leindex-mcp/package.json"))
+            .expect("npm package metadata");
+        let lock = serde_json::from_str(&read_file("packages/npm-leindex-mcp/native-lock.json"))
+            .expect("npm native release lock");
+        (npm, lock)
+    }
+
+    /// VAL-CROSS-014 / VAL-DOCS-005: every published native surface resolves
+    /// the same executable version. The exact private npm forward RC is a
+    /// separate packaging revision with four same-version locked companions.
     #[test]
-    fn all_surfaces_share_same_version() {
+    fn all_surfaces_resolve_same_native_version() {
         let cargo = read_file("Cargo.toml");
-        let npm_pkg = read_file("packages/npm-leindex-mcp/package.json");
+        let (npm_pkg, native_lock) = npm_version_sources();
         let pypi_proj = read_file("packages/pypi-leindex/pyproject.toml");
         let install_sh = read_file("install.sh");
 
         let cargo_v = extract_version(&cargo).expect("Cargo.toml version");
-
-        let npm_v = npm_pkg
-            .lines()
-            .find_map(|line| {
-                let trimmed = line.trim();
-                trimmed
-                    .strip_prefix("\"version\":")
-                    .map(|v| v.trim().trim_matches(',').trim_matches('"'))
-            })
-            .expect("npm package.json version");
-
         let pypi_v = extract_version(&pypi_proj).expect("pyproject.toml version");
-
         let install_v = install_sh
             .lines()
             .find_map(|line| {
@@ -495,11 +571,6 @@ mod version_parity {
             .expect("install.sh SCRIPT_VERSION");
 
         assert_eq!(
-            cargo_v, npm_v,
-            "npm version drift: cargo={} npm={}",
-            cargo_v, npm_v
-        );
-        assert_eq!(
             cargo_v, pypi_v,
             "PyPI version drift: cargo={} pypi={}",
             cargo_v, pypi_v
@@ -509,6 +580,99 @@ mod version_parity {
             "install.sh version drift: cargo={} install.sh={}",
             cargo_v, install_v
         );
+        npm_version_contract(&cargo_v, &npm_pkg, &native_lock)
+            .expect("npm must pin the same native release");
+    }
+
+    #[test]
+    fn npm_private_forward_version_exception_is_narrow_and_fails_closed() {
+        use serde_json::json;
+
+        // Exercise the specifically reviewed exception independent of a later
+        // ordinary same-version release updating the source package metadata.
+        let (mut npm, mut lock) = npm_version_sources();
+        let native = FORWARD_NATIVE_VERSION;
+        let candidate = FORWARD_NPM_VERSION;
+        npm["private"] = json!(true);
+        npm["version"] = json!(candidate);
+        lock["nativeVersion"] = json!(native);
+        lock["packageVersion"] = json!(candidate);
+        for (_, companion) in NATIVE_TARGETS {
+            npm["optionalDependencies"][companion] = json!(candidate);
+        }
+        assert!(npm_version_contract(native, &npm, &lock).is_ok());
+
+        for (field, value) in [
+            ("private", json!(false)),
+            ("private", json!("true")),
+            ("version", json!("2.2.3-rc.0")),
+            ("name", json!("@unrelated/mcp")),
+        ] {
+            let mut invalid = npm.clone();
+            invalid[field] = value;
+            assert!(npm_version_contract(native, &invalid, &lock).is_err());
+        }
+        let mut no_private_flag = npm.clone();
+        no_private_flag.as_object_mut().unwrap().remove("private");
+        assert!(npm_version_contract(native, &no_private_flag, &lock).is_err());
+
+        for (field, value) in [
+            ("nativeVersion", json!("2.2.2")),
+            ("packageVersion", json!("2.2.1")),
+            ("schema", json!("unreviewed")),
+        ] {
+            let mut invalid = lock.clone();
+            invalid[field] = value;
+            assert!(npm_version_contract(native, &npm, &invalid).is_err());
+        }
+        for (target, companion) in NATIVE_TARGETS {
+            let mut invalid = npm.clone();
+            invalid["optionalDependencies"][companion] = json!("^2.2.2-rc.0");
+            assert!(npm_version_contract(native, &invalid, &lock).is_err());
+            let mut missing = npm.clone();
+            missing["optionalDependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove(companion);
+            assert!(npm_version_contract(native, &missing, &lock).is_err());
+            let mut invalid = lock.clone();
+            invalid["targets"][target]["name"] = json!("@unrelated/companion");
+            assert!(npm_version_contract(native, &npm, &invalid).is_err());
+            let mut missing = lock.clone();
+            missing["targets"].as_object_mut().unwrap().remove(target);
+            assert!(npm_version_contract(native, &npm, &missing).is_err());
+        }
+        let mut extra = npm.clone();
+        extra["optionalDependencies"]["@unrelated/native"] = json!(candidate);
+        assert!(npm_version_contract(native, &extra, &lock).is_err());
+        let mut extra = lock.clone();
+        extra["targets"]["unreviewed"] = json!({"name":"@unrelated/native"});
+        assert!(npm_version_contract(native, &npm, &extra).is_err());
+
+        // Coherently repinning the package and every companion to another RC
+        // does not widen the expressly reviewed private exception.
+        let unreviewed = "2.2.3-rc.0";
+        let mut unreviewed_npm = npm.clone();
+        let mut unreviewed_lock = lock.clone();
+        unreviewed_npm["version"] = json!(unreviewed);
+        unreviewed_lock["packageVersion"] = json!(unreviewed);
+        for (_, companion) in NATIVE_TARGETS {
+            unreviewed_npm["optionalDependencies"][companion] = json!(unreviewed);
+        }
+        assert!(npm_version_contract(native, &unreviewed_npm, &unreviewed_lock).is_err());
+        let mut other_native = lock.clone();
+        other_native["nativeVersion"] = json!("2.2.0");
+        assert!(npm_version_contract("2.2.0", &npm, &other_native).is_err());
+
+        // Public metadata with ordinary native/package parity is still valid;
+        // changing only the private flag on a divergent RC above is not.
+        npm["private"] = json!(false);
+        npm["version"] = json!(native);
+        lock["packageVersion"] = json!(native);
+        for (_, companion) in NATIVE_TARGETS {
+            npm["optionalDependencies"][companion] = json!(native);
+        }
+        assert!(npm_version_contract(native, &npm, &lock).is_ok());
     }
 
     /// Read an integer floor out of an installer's shell/PowerShell
@@ -823,19 +987,19 @@ mod per_surface_journeys {
     /// a live MCP round-trip is exercised by the user-testing validator.
     #[test]
     fn npm_wrapper_sets_ort_dylib_path_from_bundled_lib() {
-        let wrapper = read_file("packages/npm-leindex-mcp/bin/mcp-wrapper.js");
+        let (wrapper, runtime) = npm_hookless_runtime_sources();
+        let environment = npm_runtime_environment_body(&runtime);
 
-        // The wrapper must compute a bundled ORT path and apply it to env.
+        // The shared resolver supplies ORT from the exact verified companion,
+        // then the environment helper supplies it to the actual MCP child.
+        // test-native-runtime.js exercises this on staged installed files.
         assert!(
-            wrapper.contains("findBundledOrt"),
-            "VAL-NPM-003: npm wrapper must compute the bundled ORT path via findBundledOrt()"
+            runtime.contains("ort: pathApi.join(root, 'lib', ortName)")
+                && environment.contains("env.ORT_DYLIB_PATH = runtime.ort"),
+            "VAL-NPM-003: MCP must use the verified companion ORT when no override is set"
         );
         assert!(
-            wrapper.contains("env.ORT_DYLIB_PATH"),
-            "VAL-NPM-003: npm wrapper must set env.ORT_DYLIB_PATH before spawning"
-        );
-        assert!(
-            !wrapper.contains("MODELS_DIR"),
+            !wrapper.contains("MODELS_DIR") && !runtime.contains("MODELS_DIR"),
             "VAL-NPM-001: npm wrapper must leave model provisioning to leindex setup"
         );
         // The npm setup script bridges into `leindex setup` so users can
@@ -990,41 +1154,39 @@ mod cross_surface_fallback_consistency {
 }
 
 // ============================================================================
-// VAL-CROSS-002 / VAL-NPM-007: Falls back to TF-IDF if neural not configured.
-// If the bundled lib is missing or corrupt on the npm surface, the MCP server
-// still responds to search tool calls using TF-IDF.
+// VAL-CROSS-002 / VAL-NPM-007: Ordinary native discovery still permits
+// TF-IDF fallback. A managed hookless companion, however, must be complete
+// and verified before launch; a corrupt approved package is not a different
+// unconfigured runtime. Explicit external binaries keep their own discovery.
 // ============================================================================
 
 mod npm_tfidf_fallback {
     use super::*;
 
-    /// VAL-NPM-007 / VAL-CROSS-002: the npm wrapper must still spawn the
-    /// binary when bundled ORT is missing (so MCP search degrades to
-    /// TF-IDF rather than aborting). The wrapper must NOT call
-    /// `process.exit(1)` if findBundledOrt returns null - only the
-    /// missing-binary case exits 1.
+    /// Guard the wrapper's delegation to managed verification vs external
+    /// discovery. The Node fixture suite tests both paths using the actual
+    /// MCP entry point and an inert child, so missing/corrupt pinned ORT
+    /// cannot fall through to a launch, while an external binary without ORT
+    /// receives no unrelated bundled path.
     #[test]
-    fn npm_wrapper_does_not_exit_when_bundled_ort_missing() {
-        let wrapper = read_file("packages/npm-leindex-mcp/bin/mcp-wrapper.js");
-
-        // The exit(1) must be reserved for a missing binary, not a missing
-        // bundled ORT.
-        let exit_calls: Vec<&str> = wrapper
-            .lines()
-            .filter(|line| line.contains("process.exit(1)"))
-            .collect();
+    fn npm_managed_ort_is_verified_and_external_runtime_keeps_discovery() {
+        let (wrapper, runtime) = npm_hookless_runtime_sources();
+        let review = wrapper
+            .find("runtime = resolveRuntime()")
+            .expect("runtime resolution");
+        let launch = wrapper
+            .find("spawn(runtime.binary")
+            .expect("verified MCP launch");
         assert!(
-            !exit_calls.is_empty(),
-            "npm wrapper must exit 1 when the binary is missing"
+            review < launch
+                && runtime.contains("fingerprint(fileSystem, pathname, stat) !== expected.sha256")
+                && runtime.contains("fail('INVALID_NATIVE_PACKAGE'"),
+            "managed runtime verification must finish before launch"
         );
-        for line in &exit_calls {
-            // Each exit must be associated with the missing-binary case,
-            // not with missing ORT.
-            assert!(
-                !line.to_lowercase().contains("ort") && !line.to_lowercase().contains("onnx"),
-                "npm wrapper must NOT exit on missing bundled ORT (TF-IDF fallback); got: {}",
-                line
-            );
-        }
+        assert!(
+            runtime.contains("const external = externalRuntime(env, process.platform)")
+                && runtime.contains("return { binary, lib: null, ort: null };"),
+            "explicit external runtime must retain ordinary native ORT discovery"
+        );
     }
 }

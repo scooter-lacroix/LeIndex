@@ -305,6 +305,39 @@ check('MCP, setup, exec and getters resolve the same exact binary and canonical 
   }
   assert.equal(f.lifetime.filter((i) => i === 'report').length, 1);
 });
+check('MCP child inherits explicit ORT; unset or empty selects the verified bundled path', () => {
+  for (const override of [undefined, '', '/owner/custom ORT.so']) {
+    const f = isolated(), d = f.runtime('linux-x64');
+    if (override !== undefined) f.proc.env.ORT_DYLIB_PATH = override;
+    f.proc.env.FIXTURE_VALUE = 'preserved';
+    const original = { ...f.proc.env };
+    f.entry('entrypoint');
+    const calls = f.lifetime.filter((i) => Array.isArray(i) && i[0] === 'spawn');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][1], d.installed + '/' + d.exec);
+    assert.deepEqual(Array.from(calls[0][2]), ['mcp', '--stdio']);
+    assert.equal(calls[0][3].env.ORT_DYLIB_PATH, override || d.installed + '/' + d.ort);
+    assert.equal(calls[0][3].env.FIXTURE_VALUE, 'preserved');
+    assert.deepEqual(f.proc.env, original, 'resolved environment must not mutate the caller');
+  }
+});
+
+check('corrupt managed ORT refuses actual MCP spawn; explicit external binary keeps ORT discovery', () => {
+  const damaged = isolated(), d = damaged.runtime('linux-x64');
+  damaged.file(d.installed + '/' + d.ort, 's'.repeat(33), 0o644);
+  assert.throws(() => damaged.entry('entrypoint'), (e) => e.status === 1);
+  assert(damaged.lifetime.some((i) => Array.isArray(i) && i[0] === 'stderr' && i[1].includes('wrapper pin: lib/')));
+  assert(!damaged.lifetime.some((i) => Array.isArray(i) && i[0] === 'spawn'));
+  const external = isolated();
+  external.file('/owner/intended/leindex', 'owned fixture binary', 0o755);
+  external.proc.env.LEINDEX_BINARY_PATH = '/owner/intended/leindex';
+  external.entry('entrypoint');
+  const calls = external.lifetime.filter((i) => Array.isArray(i) && i[0] === 'spawn');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], '/owner/intended/leindex');
+  assert.equal(calls[0][3].env.ORT_DYLIB_PATH, undefined);
+});
+
 check('missing optional exits MCP/setup on stderr only without spawning any process', () => {
   const f = isolated();
   assert.throws(() => f.entry('entrypoint'), (e) => e.status === 1);
@@ -332,8 +365,8 @@ if (process.env.LEINDEX_HOOKLESS_TEST_SCRATCH && process.platform === 'linux' &&
       const script = '#!/usr/bin/env node\n' +
         "let req=''; const args=process.argv.slice(2); " +
         "if (args[0]==='mcp'){process.stdin.on('data',x=>req+=x);process.stdin.on('end',()=>{" +
-        "let x=JSON.parse(req);process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:x.id,result:{ort:process.env.ORT_DYLIB_PATH}})+'\\n')})} " +
-        "else {process.stdout.write(JSON.stringify({args,ort:process.env.ORT_DYLIB_PATH}))}\n";
+        "let x=JSON.parse(req);process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:x.id,result:{args,binary:process.argv[1],ort:process.env.ORT_DYLIB_PATH}})+'\\n')})} " +
+        "else {process.stdout.write(JSON.stringify({args,binary:process.argv[1],ort:process.env.ORT_DYLIB_PATH}))}\n";
       for (const rel of d.files) {
         const payload = rel === d.exec ? script : 'r'.repeat(33);
         const location = path.join(native, rel);
@@ -349,15 +382,54 @@ if (process.env.LEINDEX_HOOKLESS_TEST_SCRATCH && process.platform === 'linux' &&
       fs.writeFileSync(path.join(installed, 'native-lock.json'), JSON.stringify(lock));
       const env = { ...process.env, HOME: work };
       for (const name of ['LEINDEX_BINARY_PATH', 'ORT_DYLIB_PATH', 'LEINDEX_BINARY_VERSION', 'LEINDEX_BINARY_CHANNEL', 'NODE_OPTIONS', 'NODE_PATH']) delete env[name];
-      const run = (name, input, ...args) => spawnSync(process.execPath, [path.join(installed, 'bin', name), ...args],
-        { input, encoding: 'utf8', env, cwd: work, timeout: 10000 });
-      const mcp = run('mcp-wrapper.js', '{"jsonrpc":"2.0","method":"initialize","id":12}\n');
-      assert.equal(mcp.status, 0, mcp.stderr);
-      assert.equal(mcp.stderr, '');
-      assert.deepEqual(JSON.parse(mcp.stdout), { jsonrpc: '2.0', id: 12, result: { ort: path.join(native, d.ort) } });
-      const setup = run('setup-wrapper.js', '', '--check', 'space value');
-      assert.equal(setup.status, 0, setup.stderr);
-      assert.deepEqual(JSON.parse(setup.stdout), { args: ['setup', '--check', 'space value'], ort: path.join(native, d.ort) });
+      const run = (name, input, args = [], overrides = {}) => spawnSync(process.execPath,
+        [path.join(installed, 'bin', name), ...args],
+        { input, encoding: 'utf8', env: { ...env, ...overrides }, cwd: work, timeout: 10000 });
+      const request = '{"jsonrpc":"2.0","method":"initialize","id":12}\n';
+      const bundledOrt = path.join(native, d.ort);
+      const bundledBinary = path.join(native, d.exec);
+      const explicitOrt = path.join(work, 'user ORT path not opened by this inert fixture.so');
+      const assertMcp = (overrides, ort, binary = bundledBinary) => {
+        const mcp = run('mcp-wrapper.js', request, [], overrides);
+        assert.equal(mcp.status, 0, mcp.stderr);
+        assert.equal(mcp.stderr, '');
+        const args = ['mcp', '--stdio'];
+        const result = ort === undefined ? { args, binary } : { args, binary, ort };
+        assert.deepEqual(JSON.parse(mcp.stdout), { jsonrpc: '2.0', id: 12, result });
+      };
+      assertMcp({}, bundledOrt);
+      assertMcp({ ORT_DYLIB_PATH: '' }, bundledOrt);
+      assertMcp({ ORT_DYLIB_PATH: explicitOrt }, explicitOrt);
+      for (const [overrides, ort] of [[{}, bundledOrt], [{ ORT_DYLIB_PATH: '' }, bundledOrt], [{ ORT_DYLIB_PATH: explicitOrt }, explicitOrt]]) {
+        const setup = run('setup-wrapper.js', '', ['--check', 'space value'], overrides);
+        assert.equal(setup.status, 0, setup.stderr);
+        assert.deepEqual(JSON.parse(setup.stdout), { args: ['setup', '--check', 'space value'], binary: bundledBinary, ort });
+      }
+      // A managed companion whose pinned ORT is missing or altered must fail
+      // *before* launching the child, even if an explicit ORT path was set.
+      const originalOrt = fs.readFileSync(bundledOrt);
+      fs.writeFileSync(bundledOrt, Buffer.alloc(originalOrt.length, 's'));
+      const corrupt = run('mcp-wrapper.js', request, [], { ORT_DYLIB_PATH: explicitOrt });
+      assert.equal(corrupt.status, 1);
+      assert.equal(corrupt.stdout, '');
+      assert.match(corrupt.stderr, /wrapper pin: lib\//);
+      fs.writeFileSync(bundledOrt, originalOrt);
+      const heldOrt = path.join(work, 'held-ort-fixture-only');
+      fs.renameSync(bundledOrt, heldOrt);
+      for (const overrides of [{}, { ORT_DYLIB_PATH: explicitOrt }]) {
+        const missingOrt = run('mcp-wrapper.js', request, [], overrides);
+        assert.equal(missingOrt.status, 1);
+        assert.equal(missingOrt.stdout, '');
+        assert.match(missingOrt.stderr, /Cannot use LeIndex native runtime/);
+      }
+      // An explicit developer binary is a separate runtime, not a corrupt
+      // managed fallback. No unrelated bundled ORT is supplied; only the
+      // caller's nonempty override is passed through, if any.
+      const externalBinary = path.join(work, 'explicit external fixture');
+      fs.writeFileSync(externalBinary, script, { mode: 0o755 });
+      assertMcp({ LEINDEX_BINARY_PATH: externalBinary }, undefined, externalBinary);
+      assertMcp({ LEINDEX_BINARY_PATH: externalBinary, ORT_DYLIB_PATH: explicitOrt }, explicitOrt, externalBinary);
+      fs.renameSync(heldOrt, bundledOrt);
       fs.renameSync(native, path.join(work, 'held-fixture-only'));
       const missing = run('mcp-wrapper.js', '');
       assert.equal(missing.status, 1);
