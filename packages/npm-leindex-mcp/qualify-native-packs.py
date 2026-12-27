@@ -3,7 +3,7 @@
 Only disposable fixtures and read-only loopback registry; no registry publishing.
 CI requires active daemon on Unix. Local inline diagnostic can never pass CI.
 """
-import argparse,base64,collections,ctypes,hashlib,io,json,os,platform,queue,shutil,socket,stat,subprocess,tarfile,tempfile,threading,time
+import argparse,base64,collections,ctypes,hashlib,io,json,os,platform,queue,shutil,socket,stat,subprocess,sys,tarfile,tempfile,threading,time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path,PurePosixPath
 from urllib.parse import unquote,urlsplit
@@ -201,14 +201,39 @@ def verify_runtime(wrapper,shim,where,env,target):
     require(not Path(env['STALE_MARK']).exists(),'stale wrapper or executable ran')
     return {'version':r['version'],'tools':r['tools'],'setupExit':wrapped.returncode,'binarySha256':digest(b),'daemonSha256':digest(daemon) if daemon else None,'noticeFiles':len(manifest['noticeStage'])},b,daemon,ort,argv
 
-def check_ort(ort):
-    dll_dir=os.add_dll_directory(str(ort.parent)) if os.name=='nt' else None
-    try:
-        module=ctypes.CDLL(str(ort));fn=module.OrtGetApiBase;fn.restype=ctypes.c_void_p
-        require(bool(fn()),'OrtGetApiBase returned null')
-    finally:
-        if dll_dir:dll_dir.close()
-    return {'sha256':digest(ort),'OrtGetApiBase':True,'gpuWorkloadProven':False}
+# A DLL loaded into the qualification parent remains mapped on Windows even
+# after its add_dll_directory handle is closed. Let a bounded child own the
+# mapping so the OS releases it before the disposable install tree is removed.
+ORT_PROBE_CODE=r'''
+import ctypes,hashlib,os,sys
+from pathlib import Path
+ort=Path(sys.argv[1]);expected=sys.argv[2]
+def sha256():
+    with ort.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+if not ort.is_absolute() or ort.resolve(strict=True)!=ort or sha256()!=expected:
+    raise ValueError('ORT probe path or SHA-256 mismatch')
+dll_dir=os.add_dll_directory(str(ort.parent)) if os.name=='nt' else None
+try:
+    module=ctypes.CDLL(str(ort));fn=module.OrtGetApiBase
+    fn.argtypes=[];fn.restype=ctypes.c_void_p
+    if not fn():raise ValueError('OrtGetApiBase returned null')
+    if sha256()!=expected:raise ValueError('ORT changed during probe')
+finally:
+    if dll_dir:dll_dir.close()
+print(expected)
+'''
+
+def check_ort(ort,expected,cwd,env):
+    ort=ort.resolve(strict=True)
+    require(digest(ort)==expected,'installed ORT SHA-256 mismatch before probe')
+    require(Path(sys.executable).is_absolute(),'ORT probe requires the qualification interpreter')
+    # subprocess.run waits for normal exit, or kills and waits on timeout.
+    # The child uses the same private fixture environment and an absolute path.
+    r=run([sys.executable,'-I','-S','-B','-X','utf8','-c',ORT_PROBE_CODE,ort,expected],cwd,env,timeout=30)
+    require(r.returncode==0,('ORT probe failed',r.returncode,r.stderr))
+    require(r.stdout==expected+'\n','ORT probe returned an invalid receipt')
+    require(digest(ort)==expected,'installed ORT SHA-256 mismatch after probe')
+    return {'sha256':expected,'OrtGetApiBase':True,'gpuWorkloadProven':False}
 
 def refuse(wrapper,cwd,env,reason):
     x=run([NODE,wrapper/'bin/mcp-wrapper.js'],cwd,env)
@@ -373,7 +398,8 @@ def qualify(packs,manifest,npm_cli,out,expected_target,diagnostic=False):
                     wrapper=node_modules/'leindex-synthetic-consumer/node_modules'/WRAPPER;shim=None
                 entry,b,daemon,ort,argv=verify_runtime(wrapper,shim,cwd,e,target);result['cases'][name]=entry
                 if name=='clean':
-                    result['ortLoad']=check_ort(ort)
+                    expected_ort=manifest['packs'][MAP[target]]['members']['lib/'+ort.name]['sha256']
+                    result['ortLoad']=check_ort(ort,expected_ort,cwd,e)
                     if os.name=='nt':result['daemon']={'activeDaemonProven':False,'inlineOnlyWindows':True}
                     elif diagnostic:result['daemon']={'activeDaemonProven':False,'localInlineDiagnostic':True}
                     else:result['daemon']=qualify_daemon(b,daemon,ort,argv,cwd,e)

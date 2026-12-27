@@ -84,6 +84,7 @@ jobs:
         run: |
           python notice-gate.py
           python test-rust-corpus.py
+          python -B test-ort-probe.py
           if python notice-gate.py --require-publication-ready; then
             echo "Unreviewed distribution must not be publishable" >&2
             exit 1
