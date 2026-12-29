@@ -1,6 +1,6 @@
 [package]
 name = "leindex"
-version = "2.2.1"
+version = "2.5.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["LeIndex Contributors"]
@@ -32,7 +32,9 @@ include = [
     "/src/**",
     "/tests/**",
     "/benches/**",
+    "/examples/blood_hybrid_probe.rs",
     "/build.rs",
+    "/native/blood/**",
     "/Cargo.toml",
     "/Cargo.lock",
     "/config.yaml",
@@ -653,6 +655,10 @@ required-features = ["onnx"]
 name = "neural_stage"
 path = "benches/neural_stage.rs"
 required-features = ["onnx"]
+
+[[example]]
+name = "blood_hybrid_probe"
+required-features = ["search"]
 
 [profile.release]
 lto = "thin"

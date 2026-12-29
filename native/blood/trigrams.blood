@@ -1,0 +1,41 @@
+namespace leindex_kernels
+
+fn fold(b: u8) -> u32 {
+    if b >= 65u8 && b <= 90u8 { (b + 32u8).to_u32() } else { b.to_u32() }
+}
+
+fn clear_seen(mut seen: [u64], distinct: [u32], count: u64) {
+    for i in 0u64..count {
+        let tri = distinct[i]
+        // Every entry was emitted once, immediately after setting its bit.
+        seen[(tri >> 6u32).to_u64()] ^= 1u64 << (tri & 63u32)
+    }
+}
+
+// No allocation, global state or I/O. The Rust caller owns all scratch.
+// Success returns count + 1 and restores seen. A full output buffer puts
+// one plus the next unprocessed window's start in the upper 32 bits and the
+// count in the lower 32 bits, leaving both scratch buffers ready for Rust.
+// A refused/trapped call returns 0.
+@export("leindex_blood_distinct_trigrams")
+pub fn distinct_trigrams(data: [u8], mut seen: [u64], mut distinct: [u32]) -> u64 {
+    if data.len() < 3u64 { return 1u64 }
+    if seen.len() != 262144u64 || distinct.len() == 0u64 || data.len() > 262144u64 { return 0u64 }
+    let tri = (fold(data[0]) << 8u32) | fold(data[1])
+    let count = 0u64
+    for i in 2u64..data.len() {
+        tri = ((tri << 8u32) | fold(data[i])) & 16777215u32
+        let slot = (tri >> 6u32).to_u64()
+        let bit = 1u64 << (tri & 63u32)
+        if (seen[slot] & bit) == 0u64 {
+            if count == distinct.len() {
+                return ((i - 1u64) << 32u32) | count
+            }
+            seen[slot] |= bit
+            distinct[count] = tri
+            count += 1u64
+        }
+    }
+    clear_seen(mut seen, distinct, count)
+    count + 1u64
+}

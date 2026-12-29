@@ -2,6 +2,16 @@
 
 All notable changes to the LeIndex project are documented in this file.
 
+## [2.5.0] - Unreleased
+
+- Native Linux x86-64 builds can opt in to a pinned, statically linked Blood
+  kernel for dense trigram extraction with `LEINDEX_USE_BLOOD=1`. Rust remains
+  the default. No index format change, runtime compiler,
+  additional process, or network access is introduced. Other targets, short
+  inputs, and kernel refusals keep the existing Rust extractor.
+- Symbol-name searches borrow valid UTF-8 directly from the index until a match
+  needs an owned name. Ranking, ordering, and live line conversion are unchanged.
+
 ## [2.2.1] - 2026-12-01 - Live search and Git status repairs
 
 - Keep edits, additions, and renames visible in warm exact search. Scope file

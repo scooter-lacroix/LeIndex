@@ -1,0 +1,4 @@
+Package {
+    name: "leindex_kernels"
+    ffi: Ffi { symbols: ["leindex_blood_distinct_trigrams"] }
+}

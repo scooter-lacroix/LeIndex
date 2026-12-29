@@ -21,6 +21,7 @@
 
 use super::trigram::Trigram;
 use memmap2::Mmap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -779,22 +780,42 @@ impl TextIndex {
         let Some(meta) = self.file(id) else {
             return Vec::new();
         };
-        let data = &self.map[..];
-        (0..meta.sym_count)
-            .filter_map(|i| {
-                let at = self.off_syms + (meta.sym_start + i) as usize * SYM_ENTRY;
-                let (start, end) = (u32_at(data, at)?, u32_at(data, at + 4)?);
-                let name_off = u32_at(data, at + 8)? as usize;
-                let packed = u32_at(data, at + 12)?;
+        self.symbols_in(meta)
+            .map(|(name, kind, start, end)| (name.into_owned(), kind, start, end))
+            .collect()
+    }
+
+    /// Iterate the file's symbol names without allocating for valid UTF-8.
+    /// Keep lossy decoding for malformed names, as in the owned API.
+    pub(super) fn symbols_in(
+        &self,
+        meta: FileMeta<'_>,
+    ) -> impl Iterator<Item = (Cow<'_, str>, &'static str, u32, u32)> {
+        let symbol_table = self
+            .map
+            .get(self.off_syms..self.off_names)
+            .unwrap_or_default();
+        let names = self
+            .map
+            .get(self.off_names..self.off_tri)
+            .unwrap_or_default();
+        let (entries, _) = symbol_table.as_chunks::<SYM_ENTRY>();
+        entries
+            .iter()
+            .skip(meta.sym_start as usize)
+            .take(meta.sym_count as usize)
+            .filter_map(|entry| {
+                let (start, end) = (u32_at(entry, 0)?, u32_at(entry, 4)?);
+                let name_off = u32_at(entry, 8)? as usize;
+                let packed = u32_at(entry, 12)?;
                 let len = (packed & 0xff_ffff) as usize;
-                let name = data.get(self.off_names + name_off..self.off_names + name_off + len)?;
+                let name = names.get(name_off..name_off.checked_add(len)?)?;
                 let kind = KINDS
                     .get((packed >> 24) as usize)
                     .copied()
                     .unwrap_or("other");
-                Some((String::from_utf8_lossy(name).into_owned(), kind, start, end))
+                Some((String::from_utf8_lossy(name), kind, start, end))
             })
-            .collect()
     }
 
     /// The innermost recorded symbol containing byte offset `offset` in file `id`.
@@ -858,6 +879,46 @@ mod tests {
             assert_eq!(pos, buf.len());
         }
         assert_eq!(read_varint(&[0x80], &mut 0), None);
+    }
+
+    #[test]
+    fn test_borrowed_symbols_keep_owned_api_and_bound_invalid_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.bin");
+        let file = input(
+            "a.rs",
+            "Ä",
+            vec![SymbolSpan {
+                start: 0,
+                end: 2,
+                kind: 0,
+                name: "Ä".into(),
+            }],
+        );
+        write_index(&path, &[file], true).unwrap();
+        let index = TextIndex::open(&path).unwrap();
+        let meta = index.file(0).unwrap();
+        let (name, kind, start, end) = index.symbols_in(meta).next().unwrap();
+        assert!(matches!(name, Cow::Borrowed("Ä")));
+        assert_eq!(index.symbols(0), [(name.into_owned(), kind, start, end)]);
+        let names = index.off_names;
+        drop(index);
+
+        // Update only this closed fixture, never a mapped index in place.
+        let mut data = std::fs::read(&path).unwrap();
+        data[names] = 0xff;
+        std::fs::write(&path, &data).unwrap();
+        let index = TextIndex::open(&path).unwrap();
+        let (name, ..) = index.symbols_in(index.file(0).unwrap()).next().unwrap();
+        assert_eq!(&name, "��");
+        assert!(matches!(name, Cow::Owned(_)));
+        drop(index);
+
+        // Offset 48 is off_syms. A reversed range must not panic.
+        data[48..56].copy_from_slice(&((names + 1) as u64).to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+        let broken = TextIndex::open(&path).unwrap();
+        assert!(broken.symbols(0).is_empty());
     }
 
     #[test]

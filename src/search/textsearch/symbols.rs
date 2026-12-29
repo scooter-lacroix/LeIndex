@@ -28,6 +28,40 @@ pub struct SymbolHit {
     pub rank: u8,
 }
 
+// Only returned hits need owned names and paths. Keep the mapped names
+// borrowed over verification and sorting, including large paginated matches.
+struct Candidate<'a> {
+    root: usize,
+    rel: &'a str,
+    name: std::borrow::Cow<'a, str>,
+    kind: &'static str,
+    line: u32,
+    end_line: u32,
+    rank: u8,
+    ordinal: usize,
+}
+
+impl<'a> Candidate<'a> {
+    fn key(&self) -> (u8, usize, &'a str, u32, usize) {
+        (self.rank, self.root, self.rel, self.line, self.ordinal)
+    }
+}
+
+impl From<Candidate<'_>> for SymbolHit {
+    fn from(hit: Candidate<'_>) -> Self {
+        Self {
+            root: hit.root,
+            rel: hit.rel.to_owned(),
+            name: hit.name.into_owned(),
+            kind: hit.kind,
+            line: hit.line,
+            end_line: hit.end_line,
+            rank: hit.rank,
+            stale: false,
+        }
+    }
+}
+
 /// Find symbol definitions by name across indexed roots. Symbols come from the
 /// index, so this needs no PDG and no parsing; exact matches sort first.
 /// Returns `(window, total)`.
@@ -39,7 +73,7 @@ pub fn search_symbols(
     offset: usize,
     limit: Option<usize>,
 ) -> (Vec<SymbolHit>, usize) {
-    let mut hits: Vec<SymbolHit> = Vec::new();
+    let mut hits = Vec::new();
     for (root_id, spec) in roots.iter().enumerate() {
         let Some(index) = &spec.index else { continue };
         for id in index.file_ids() {
@@ -47,43 +81,75 @@ pub fn search_symbols(
             if !spec.filter.allows(meta.path) {
                 continue;
             }
-            for (name, kind, start, end) in index.symbols(id) {
+            for (name, kind, start, end) in index.symbols_in(meta) {
                 if !kinds.is_empty() && !kinds.iter().any(|k| k.eq_ignore_ascii_case(kind)) {
                     continue;
                 }
                 if !compiled.is_match(name.as_bytes()) {
                     continue;
                 }
-                let lowered = name.to_ascii_lowercase();
-                let rank = if lowered == pattern_lower {
-                    0
-                } else if lowered.starts_with(pattern_lower) {
-                    1
-                } else {
-                    2
-                };
-                hits.push(SymbolHit {
+                let rank = rank_name(&name, pattern_lower);
+                hits.push(Candidate {
                     root: root_id,
-                    rel: meta.path.to_string(),
+                    rel: meta.path,
                     name,
                     kind,
                     line: start,
                     end_line: end,
-                    stale: false,
                     rank,
+                    ordinal: hits.len(),
                 });
             }
         }
     }
-    hits.sort_by(|a, b| (a.rank, a.root, &a.rel, a.line).cmp(&(b.rank, b.root, &b.rel, b.line)));
     let total = hits.len();
-    let mut window: Vec<SymbolHit> = hits
-        .into_iter()
-        .skip(offset)
-        .take(limit.unwrap_or(usize::MAX))
-        .collect();
-    convert_window_lines(roots, &mut window);
+    let mut window = select_window(hits, offset, limit);
+    if !window.is_empty() {
+        convert_window_lines(roots, &mut window);
+    }
     (window, total)
+}
+
+fn select_window(
+    mut hits: Vec<Candidate<'_>>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Vec<SymbolHit> {
+    if offset >= hits.len() || limit == Some(0) {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(limit.unwrap_or(usize::MAX));
+    if end < hits.len() {
+        hits.select_nth_unstable_by_key(end, Candidate::key);
+        hits.truncate(end);
+    }
+    // The ordinal preserves the prior stable order even across ties at the
+    // window boundary (such as two different symbols at the same offset).
+    hits.sort_unstable_by_key(Candidate::key);
+    hits.into_iter().skip(offset).map(SymbolHit::from).collect()
+}
+
+// Preserve the ASCII-only ranking (including a caller-provided pattern that
+// isn't actually lowercase). Regex matching itself keeps its original Unicode
+// and word-boundary behavior. Comparing raw bytes is intentional: this prefix
+// is a ranking key, not a string later returned to a caller.
+fn rank_name(name: &str, pattern_lower: &str) -> u8 {
+    let matches = name
+        .as_bytes()
+        .get(..pattern_lower.len())
+        .is_some_and(|prefix| {
+            prefix
+                .iter()
+                .zip(pattern_lower.bytes())
+                .all(|(&a, b)| a.to_ascii_lowercase() == b)
+        });
+    if !matches {
+        2
+    } else if name.len() == pattern_lower.len() {
+        0
+    } else {
+        1
+    }
 }
 
 /// Convert the window's byte offsets to line numbers, reading the live files.
@@ -154,6 +220,60 @@ mod tests {
             index,
             filter: crate::search::textsearch::FileFilter::new(&[], &[], None),
             bypass_ignore: false,
+        }
+    }
+
+    #[test]
+    fn test_partial_window_matches_stable_sort_for_every_page_and_tie() {
+        let candidates = || {
+            (0..63)
+                .map(|ordinal| Candidate {
+                    root: ordinal % 2,
+                    rel: ["c.rs", "a.rs", "b.rs"][ordinal % 3],
+                    name: ordinal.to_string().into(),
+                    kind: "function",
+                    line: (ordinal % 3) as u32,
+                    end_line: 90,
+                    rank: (ordinal % 2) as u8,
+                    ordinal,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut sorted = candidates();
+        sorted.sort_by_key(|c| (c.rank, c.root, c.rel, c.line));
+        for offset in 0..=65 {
+            for limit in [None, Some(0), Some(1), Some(8), Some(63), Some(usize::MAX)] {
+                let actual: Vec<_> = select_window(candidates(), offset, limit)
+                    .into_iter()
+                    .map(|h| h.name)
+                    .collect();
+                let expected: Vec<_> = sorted
+                    .iter()
+                    .skip(offset)
+                    .take(limit.unwrap_or(usize::MAX))
+                    .map(|c| c.name.as_ref())
+                    .collect();
+                assert_eq!(actual, expected, "offset {offset}, limit {limit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rank_is_output_compatible_for_unicode_and_raw_patterns() {
+        for name in [
+            "", "PARSE", "ParseAll", "parseπ", "πParse", "naïve", "Kelvin",
+        ] {
+            for pattern in ["", "parse", "Parse", "naï", "π", "Kelvin", "kelvin", "zz"] {
+                let lowered = name.to_ascii_lowercase();
+                let baseline = if lowered == pattern {
+                    0
+                } else if lowered.starts_with(pattern) {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(rank_name(name, pattern), baseline, "{name:?} {pattern:?}");
+            }
         }
     }
 

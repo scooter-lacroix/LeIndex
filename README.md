@@ -9,6 +9,10 @@
 
 </div>
 
+The standard Cargo build has no Blood dependency. On Linux x86-64, a pinned
+Blood kernel can accelerate dense trigram extraction without changing index
+files or search results. See the [hybrid build and verification guide](https://github.com/scooter-lacroix/LeIndex/blob/master/docs/BLOOD_HYBRID.md).
+
 # LeIndex
 
 **Semantic code intelligence for humans and AI agents — a Program Dependence Graph, hybrid neural search, and 18+ structural operations behind five tools and one small daemon.**
