@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LeIndex Desktop</title>
+  <link rel="stylesheet" href="ui.css">
+  <script type="module" src="renderer.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to workspace</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Workspace navigation">
+      <div class="brand"><span class="logo" aria-hidden="true">∴</span><div><strong>LeIndex</strong><small>DESKTOP</small></div></div>
+      <button id="open" class="open"><span aria-hidden="true">＋</span> Open project</button>
+      <section class="nav-section"><h2>WORKSPACE</h2>
+        <nav id="nav"><button data-view="source" aria-current="page"><span>▤</span> Source</button>
+          <button data-view="search"><span>⌕</span> Search</button>
+          <button data-view="graph"><span>◇</span> Graph</button>
+          <button data-view="agent"><span>↗</span> Agent setup</button>
+          <button data-view="settings"><span>⚙</span> Settings</button></nav>
+      </section>
+      <section class="recent nav-section" aria-label="Recent projects"><h2>RECENT PROJECTS</h2><div id="recents"></div></section>
+      <div class="sidebar-foot"><span class="dot"></span> LOCAL WORKSPACE</div>
+    </aside>
+    <main id="content" tabindex="-1">
+      <header class="workbar">
+        <div class="work-project"><span class="eyebrow">PROJECT</span><strong id="project-label">No project selected</strong><div id="project-path"></div></div>
+        <div class="work-actions"><span id="index-status" class="badge">No index loaded</span><button id="start-index" class="primary" disabled>Build index</button><button id="cancel-index" hidden>Cancel</button></div>
+      </header>
+      <div id="progress" class="progress" hidden role="status"><progress aria-label="Indexing in progress"></progress><span></span></div>
+      <div id="message" role="status" aria-live="polite" hidden></div>
+      <div id="view" class="view"></div>
+    </main>
+  </div>
+</body>
+</html>
