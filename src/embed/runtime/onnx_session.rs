@@ -442,13 +442,11 @@ impl ProbeStderr {
 
     /// Smallest grace granted to the reader thread before reading what it has.
     ///
-    /// The child is reaped by the time `reason` runs, so EOF is imminent and the
-    /// drain completes in microseconds — but "imminent" is a scheduling
-    /// expectation, not a guarantee, and a fixed cap shorter than the time the
-    /// OS takes to run the reader on a loaded host drops exactly the line this
-    /// exists to keep. A floor that does not depend on the remaining budget keeps
-    /// the report deterministic without weakening the never-block-forever
-    /// property, which the deadline-vs-grace bound below still provides.
+    /// The child is reaped by the time `reason` runs, but descendants can retain
+    /// the pipe and a loaded host can delay the reader. Give it a bounded
+    /// opportunity to collect the tail, not a guarantee that the reason arrives.
+    /// If the reader misses this window, report the available tail (or no reason)
+    /// rather than waiting indefinitely.
     const MIN_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
     fn capture(mut reader: impl std::io::Read + Send + 'static) -> Self {
@@ -476,12 +474,22 @@ impl ProbeStderr {
     }
 
     fn reason(&self, deadline: Instant) -> Option<String> {
-        // The probe's remaining budget bounds descendants that inherited the pipe
-        // and never close it, but it must never shrink the grace below the floor:
-        // on the timeout path `remaining` is already 0, and waiting 0 there made
-        // the diagnostic unreportable in precisely the case it is wanted.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let _ = self.done.recv_timeout(remaining.max(Self::MIN_DRAIN_GRACE));
+        self.reason_after_wait(deadline, Instant::now(), |duration| {
+            let _ = self.done.recv_timeout(duration);
+        })
+    }
+
+    fn reason_after_wait(
+        &self,
+        deadline: Instant,
+        now: Instant,
+        wait: impl FnOnce(Duration),
+    ) -> Option<String> {
+        // The probe's remaining budget bounds descendants that retain the pipe,
+        // but expiry cannot reduce the grace to zero: the timeout path is
+        // precisely where a final diagnostic matters.
+        let remaining = deadline.saturating_duration_since(now);
+        wait(remaining.max(Self::MIN_DRAIN_GRACE));
         let output = self.output.lock().unwrap_or_else(|p| p.into_inner());
         String::from_utf8_lossy(&output)
             .lines()
@@ -539,40 +547,88 @@ mod tests {
         assert_eq!(stderr.reason(deadline).as_deref(), Some("verbose failure"));
     }
 
-    /// A reader that stays silent for `delay` before yielding its bytes, so the
-    /// drain thread is provably still blocked when `reason` is called.
-    struct SlowReader {
-        data: Vec<u8>,
-        delay: Duration,
-        slept: bool,
+    #[test]
+    fn test_probe_stderr_reports_a_reason_when_the_deadline_has_already_passed() {
+        // Separate the exact expiry/grace policy from scheduling: the real
+        // reason path uses this wait-then-read method and the ordinary channel
+        // receiver. A deterministic wait records its requested duration before
+        // supplying the tail, so an expired zero-wait regression cannot pass.
+        let now = Instant::now();
+        let grace = Duration::from_millis(250);
+        assert_eq!(ProbeStderr::MIN_DRAIN_GRACE, grace);
+        for (deadline, expected) in [
+            (now - Duration::from_millis(1), grace),
+            (now, grace),
+            (now + Duration::from_millis(50), grace),
+            (now + Duration::from_secs(2), Duration::from_secs(2)),
+        ] {
+            let (finished, done) = std::sync::mpsc::channel();
+            let stderr = ProbeStderr {
+                output: Arc::new(Mutex::new(Vec::new())),
+                done,
+            };
+            let reason = stderr.reason_after_wait(deadline, now, |requested| {
+                assert_eq!(requested, expected);
+                let mut output = stderr.output.lock().unwrap();
+                assert!(output.is_empty());
+                output.extend_from_slice(b"migraphx probe failed: compile timeout\n");
+                drop(output);
+                finished.send(()).unwrap();
+                stderr.done.recv_timeout(requested).unwrap();
+            });
+            assert_eq!(reason.as_deref(), Some("compile timeout"));
+        }
     }
 
-    impl std::io::Read for SlowReader {
+    /// The output is delivered first, then the reader models a descendant
+    /// retaining the pipe. EOF is released only by the test after observing
+    /// the real bounded reason() result (or the generous fixture watchdog).
+    struct OpenAfterTail {
+        tail: std::io::Cursor<&'static [u8]>,
+        blocked: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::io::Read for OpenAfterTail {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if !self.slept {
-                std::thread::sleep(self.delay);
-                self.slept = true;
+            let count = std::io::Read::read(&mut self.tail, buf)?;
+            if count != 0 {
+                return Ok(count);
             }
-            let count = self.data.len().min(buf.len());
-            buf[..count].copy_from_slice(&self.data[..count]);
-            self.data.drain(..count);
-            Ok(count)
+            if let Some(blocked) = self.blocked.take() {
+                let _ = blocked.send(());
+                let _ = self.release.recv();
+            }
+            Ok(0)
         }
     }
 
     #[test]
-    fn test_probe_stderr_reports_a_reason_when_the_deadline_has_already_passed() {
-        // The timeout path reports after the budget is gone, so the remaining
-        // time is zero there. Capping the wait to the remaining budget made the
-        // diagnostic unreportable in exactly the case it was added for.
-        let stderr = ProbeStderr::capture(SlowReader {
-            data: b"migraphx probe failed: compile timeout\n".to_vec(),
-            delay: Duration::from_millis(50),
-            slept: false,
+    fn test_probe_stderr_expired_reason_is_available_without_waiting_for_eof() {
+        let (blocked, reader_blocked) = std::sync::mpsc::channel();
+        let (release, reader_release) = std::sync::mpsc::channel();
+        let stderr = ProbeStderr::capture(OpenAfterTail {
+            tail: std::io::Cursor::new(b"migraphx probe failed: retained pipe\n"),
+            blocked: Some(blocked),
+            release: reader_release,
         });
-        // Captured before the call, so `reason`'s own clock read puts it in the
-        // past and `remaining` is zero — the timeout path's actual condition.
-        let expired = Instant::now();
-        assert_eq!(stderr.reason(expired).as_deref(), Some("compile timeout"));
+        // The reader signals on its second read, after capture has stored the
+        // reason. Keep EOF unavailable until reason() has returned.
+        reader_blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (finished, result) = std::sync::mpsc::channel();
+        let expired = Instant::now() - Duration::from_millis(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = finished.send(stderr.reason(expired));
+        });
+        // No fragile elapsed-time lower bound; the exact 250 ms policy is
+        // covered above. The independent watchdog prevents a hang on a
+        // regression that tries to wait for the open pipe forever.
+        let reason = result.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        waiter.join().unwrap();
+        assert_eq!(
+            reason.expect("expired reason waited for EOF").as_deref(),
+            Some("retained pipe")
+        );
     }
 }

@@ -1,0 +1,108 @@
+{
+  "nativeVersion": "2.2.1",
+  "packageVersion": "2.2.2-rc.0",
+  "schema": "leindex-native-npm/v2",
+  "targets": {
+    "darwin-arm64": {
+      "archiveSha256": "4ee489a3acf039bd2c130e02f7af35bfac801c3650deb1a401e3ef306332032a",
+      "name": "@leindex/mcp-darwin-arm64",
+      "payload": {
+        "bin/leindex": {
+          "mode": "0755",
+          "sha256": "d429d533b504dd588dae996ccf296fcc0c1703b312c71b7c09847ac0c453e4d0",
+          "size": 75516472
+        },
+        "bin/leindexd": {
+          "mode": "0755",
+          "sha256": "c938c020af0193856a0674c5bac6fc1f1dd025f7d55d2b7599f5daefae753acd",
+          "size": 69954888
+        },
+        "lib/libonnxruntime.dylib": {
+          "mode": "0644",
+          "sha256": "bafe7d3f3fa8e31195501e5694e73ef240708d5df039feb272b8d506d2783a74",
+          "size": 28369192
+        }
+      }
+    },
+    "linux-arm64": {
+      "archiveSha256": "6c10e56f4505891ebee09254bab5d294137d465b7f995e6cf5abd84f203ee164",
+      "minimumGlibc": "2.39",
+      "name": "@leindex/mcp-linux-arm64-gnu",
+      "payload": {
+        "bin/leindex": {
+          "mode": "0755",
+          "sha256": "19f2075cc0ca0f57e6038786d4b50c397ff8f20061ee92d26afdb287d5d6896b",
+          "size": 76671232
+        },
+        "bin/leindexd": {
+          "mode": "0755",
+          "sha256": "e79f7c39c5a6c346cd20062d6952db525593666cb27b9c9d143343643e8188aa",
+          "size": 70748416
+        },
+        "lib/libonnxruntime.so": {
+          "mode": "0644",
+          "sha256": "d47425026b2474e1deb0b8cf22f74cd943539af85873aa3fb8052862445beef3",
+          "size": 19215360
+        },
+        "lib/libonnxruntime_providers_shared.so": {
+          "mode": "0644",
+          "sha256": "3b6be288fbfb7dff8770d08a23defdde18e8f7e0f5a2b344a0e5e238c999ea88",
+          "size": 198792
+        }
+      }
+    },
+    "linux-x64": {
+      "archiveSha256": "7cde151f70acfd261cca7e53c7d801f61fe1f66e36939a29e1c7063089c30395",
+      "minimumGlibc": "2.39",
+      "name": "@leindex/mcp-linux-x64-gnu",
+      "payload": {
+        "bin/leindex": {
+          "mode": "0755",
+          "sha256": "b10115f4ba95b82f2535b4b953cc9425445d5b5306720788355f6a06f6c1dfe6",
+          "size": 80163208
+        },
+        "bin/leindexd": {
+          "mode": "0755",
+          "sha256": "3fcd75720ce1c0e090446da2005be6543db3d9fd952df7f76280bb6bb521243e",
+          "size": 73341704
+        },
+        "lib/libonnxruntime.so": {
+          "mode": "0644",
+          "sha256": "54dc6b61ad1c231e78996303b61ec908510627a15a46735511359d6f0b1eab64",
+          "size": 29555048
+        },
+        "lib/libonnxruntime_providers_migraphx.so": {
+          "mode": "0644",
+          "sha256": "298bc2474f5e215e9016bb07f600e725a079546d2803bff9ff0e66d56c8dcaa7",
+          "size": 561152
+        },
+        "lib/libonnxruntime_providers_shared.so": {
+          "mode": "0644",
+          "sha256": "17f7cf47ad0d7b5ac895ae588fd62c7f85a13842588161b6a24c7d480f062be4",
+          "size": 15384
+        }
+      }
+    },
+    "win32-x64": {
+      "archiveSha256": "fdf1df3f87459c807d9173b966cafc946c66c35dc2325bff584e13841bf18802",
+      "name": "@leindex/mcp-win32-x64",
+      "payload": {
+        "bin/leindex.exe": {
+          "mode": "0755",
+          "sha256": "b709eef61a84c9969532f06b8ff9fb8aa73ee95dee5f3a0c1eb2ee6bff3fb4cc",
+          "size": 83134464
+        },
+        "lib/onnxruntime.dll": {
+          "mode": "0644",
+          "sha256": "5d86ecb9adda4512ac9f1cdd0048c86b69c87fdcb8058bc56e64028993f9b8ed",
+          "size": 16541256
+        },
+        "lib/onnxruntime_providers_shared.dll": {
+          "mode": "0644",
+          "sha256": "cf7f0302006447abdbdd1c8ebbb6978e8845c448cc6ce9257fd270011ff41012",
+          "size": 22088
+        }
+      }
+    }
+  }
+}

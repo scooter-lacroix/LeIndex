@@ -26,8 +26,12 @@ console.log('  ✓ All required files present\n');
 console.log('Test 2: Package.json validity');
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
 assert(pkg.name === '@leindex/mcp', 'Package name should be @leindex/mcp');
-assert(pkg.bin && pkg.bin['leindex-mcp'], 'Should have leindex-mcp bin entry');
-assert(pkg.scripts && pkg.scripts.postinstall, 'Should have postinstall script');
+assert.deepStrictEqual(pkg.bin, { 'leindex-mcp': 'bin/mcp-wrapper.js' }, 'Keep npx executable inference unambiguous');
+assert(!['preinstall', 'install', 'postinstall', 'prepare'].some((hook) => pkg.scripts[hook]), 'No install hooks in the npm wrapper');
+assert(pkg.files.includes('native-runtime.js') && !pkg.files.includes('install.js'), 'Publish the resolver, not the legacy installer');
+assert.deepStrictEqual(pkg.optionalDependencies, Object.fromEntries(
+  ['linux-x64-gnu', 'linux-arm64-gnu', 'darwin-arm64', 'win32-x64'].map((slug) => ['@leindex/mcp-' + slug, pkg.version])
+), 'Pin all native runtime packages to the exact wrapper release');
 assert(pkg.files && pkg.files.includes('bin/mcp-wrapper.js'), 'Published package should include only the MCP wrapper entrypoint');
 assert(pkg.files && pkg.files.includes('bin/setup-wrapper.js'), 'Published package should include the setup wrapper entrypoint (VAL-NPM-005)');
 const allowedBinEntries = new Set(['bin/mcp-wrapper.js', 'bin/setup-wrapper.js']);

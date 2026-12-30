@@ -3,13 +3,14 @@
 /**
  * LeIndex MCP - Setup Wrapper
  *
- * VAL-NPM-005 / VAL-NPM-006: `npm run setup` invokes `leindex setup`
- * using the bundled binary, with stdout/stderr visible to the user and
- * any additional flags forwarded. Example:
+ * VAL-NPM-005 / VAL-NPM-006: Forward setup flags to this package's resolved
+ * binary and keep stdout/stderr visible. From outside this package, use
+ * its actual absolute path, for example:
  *
- *   npm run setup                  # interactive wizard
- *   npm run setup -- --check       # status report
- *   npm run setup -- --neural --cpu
+ *   node -- "/path/to/@leindex/mcp/bin/setup-wrapper.js" --check
+ *
+ * Invoke without flags for the interactive wizard. `npm run setup` is
+ * a convenience when this package is itself the current npm project.
  *
  * Run synchronously because setup is a one-shot command, not a long-running
  * server. The same bundled-lib detection the MCP wrapper uses is applied so
@@ -19,48 +20,14 @@
  */
 
 const { spawnSync } = require('child_process');
-const path = require('path');
-const fs = require('fs');
+const { resolveRuntime, runtimeEnvironment } = require('../native-runtime.js');
 
-const BIN_DIR = path.join(__dirname);
-const LIB_DIR = path.join(__dirname, '..', 'lib');
-const binaryName = process.platform === 'win32' ? 'leindex.exe' : 'leindex';
-
-// VAL-NPM-012: LEINDEX_BINARY_PATH also applies to the setup wrapper so
-// CI and local development can run setup against a custom-built binary.
-const binaryPath = process.env.LEINDEX_BINARY_PATH
-  ? path.resolve(process.env.LEINDEX_BINARY_PATH)
-  : path.join(BIN_DIR, binaryName);
-
-if (!fs.existsSync(binaryPath)) {
-  console.error('❌ LeIndex binary not found:', binaryPath);
-  console.error('   Run: npm install');
-  console.error('   Or install manually: cargo install leindex');
-  console.error('   Or set LEINDEX_BINARY_PATH to use a custom binary');
+let runtime;
+try {
+  runtime = resolveRuntime();
+} catch (err) {
+  console.error(err.message);
   process.exit(1);
-}
-
-// Build the env in lockstep with bin/mcp-wrapper.js so setup detects the
-// same bundled ORT the MCP server uses.
-const env = Object.assign({}, process.env);
-
-if (fs.existsSync(LIB_DIR) && !env.ORT_DYLIB_PATH) {
-  const ortNames = process.platform === 'win32'
-    ? ['onnxruntime.dll']
-    : process.platform === 'darwin'
-      ? ['libonnxruntime.dylib']
-      : ['libonnxruntime.so'];
-  for (const name of ortNames) {
-    const candidate = path.join(LIB_DIR, name);
-    try {
-      if (fs.existsSync(candidate) && fs.lstatSync(candidate).size > 0) {
-        env.ORT_DYLIB_PATH = candidate;
-        break;
-      }
-    } catch (_) {
-      // Try the next candidate.
-    }
-  }
 }
 
 // Forward everything after the wrapper script name. With `npm run setup`,
@@ -68,9 +35,9 @@ if (fs.existsSync(LIB_DIR) && !env.ORT_DYLIB_PATH) {
 // user flags like `--neural --cpu` or `--check`.
 const userArgs = process.argv.slice(2);
 
-const result = spawnSync(binaryPath, ['setup', ...userArgs], {
+const result = spawnSync(runtime.binary, ['setup', ...userArgs], {
   stdio: 'inherit',
-  env
+  env: runtimeEnvironment(runtime)
 });
 
 if (result.error) {

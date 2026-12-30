@@ -106,7 +106,8 @@ and argument detail lives in the `leindex://tools/guide` MCP resource. The
 original per-tool names (`leindex_search`, `leindex_edit_apply`, …) still work
 as direct calls.
 
-Every tool is also on the CLI — the same handlers, the same output:
+Every tool is also on the standalone CLI — the same handlers, the same output.
+These CLI examples are for standalone LeIndex, not the npm MCP command:
 
 ```bash
 leindex tools list --verbose
@@ -140,7 +141,9 @@ LeIndex call replaces chains of `Grep → Read → Read → Read`.
 
 ## Quick start
 
-**Install** (choose one route, then run `leindex setup` to provision neural search):
+**Install** (choose one route). For a standalone installation, provision neural
+search by running your installed binary by its full path followed by `setup`.
+If you installed an npm wrapper, use the package-specific setup below instead.
 
 Check the [latest release](https://github.com/scooter-lacroix/LeIndex/releases/latest)
 for a matching prebuilt archive. [v2.2.0](https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.0)
@@ -161,21 +164,57 @@ bash install-leindex.sh && "${CARGO_HOME:-$HOME/.cargo}/bin/leindex" setup
 
 ```bash
 cargo install leindex
-leindex setup
+# Then run setup using the installed binary's full path.
 ```
 
 **PyPI (bootstraps the Rust binary via Cargo):**
 
 ```bash
-pip install leindex && leindex setup
+pip install leindex
+# Run the full path to the LeIndex binary installed by PyPI, followed by setup.
 ```
 
 **npm wrapper availability:** npm and the native release are published
-separately. On a fresh install, the public `@leindex/mcp@1.9.5` wrapper follows
+separately. This forward RC source is explicitly private and unpublished; its
+notice-verified source-test packs are not a public npm release. On a fresh install, the public `@leindex/mcp@1.9.5` wrapper follows
 the latest GitHub release but expects a separate `leindex-embed` executable.
 It can't complete a prebuilt install from an integrated-worker bundle that
 omits that file. Use one of the native routes above unless a compatible
 wrapper has been published to npm.
+
+**Setup with a compatible npm wrapper**
+
+Use the setup script inside the exact installed `@leindex/mcp` package.
+
+- Local install: `npm --prefix "/absolute/path/to/installing-project" root`
+  returns a top-level module directory for that prefix.
+- Global install: `npm root --global` returns the configured global module
+  directory. If you installed with an explicit custom prefix, use
+  `npm --global --prefix "/absolute/path/to/custom-prefix" root` with that prefix.
+
+These commands do not resolve a nested dependency or verify its version.
+Locate the actual package directory, including its nested location if needed.
+Check its `package.json` for the name `@leindex/mcp` and your intended version.
+Then substitute the absolute path to that package's `bin/setup-wrapper.js`
+in the command below. Keep the double quotes when the path contains spaces.
+
+Linux/macOS (example path):
+
+```sh
+node -- "/home/you/Project Space/node_modules/@leindex/mcp/bin/setup-wrapper.js" --check
+```
+
+Windows PowerShell (example path):
+
+```powershell
+node -- "C:\Users\You\Project Space\node_modules\@leindex\mcp\bin\setup-wrapper.js" --check
+```
+
+Remove `--check` to open the setup wizard, or replace it with any options
+below. Pass the flags directly after the script path; do not add `setup`
+or a second `--`. This avoids both the current project's setup script and
+a stale LeIndex command on `PATH`. The npm entry points cover MCP and setup;
+the other `leindex …` examples on this page are standalone CLI commands.
 
 The setup wizard selects local Qwen3 ONNX, managed EmbeddingGemma2 GGUF, an
 external embeddings server, or the existing configuration. TF-IDF and the PDG
@@ -185,15 +224,17 @@ services (`leindex services list|start|stop`) own the llama-server process on
 Linux; `auto_start = true` brings them up on demand for runtime embedding
 calls (`--check` never starts services).
 
-```bash
-leindex setup --embedding qwen3 --cpu
-# Linux managed service: explicit compatible runtime, or verified official download
-leindex setup --embedding embeddinggemma2 --download-llama cpu --gpu-layers 0
-# Alternative: --llama-server /absolute/path/to/llama-server
-leindex setup --embedding remote --embedding-endpoint http://127.0.0.1:9000/v1 \
-  --embedding-model your-served-model
-leindex setup --check
-```
+For standalone LeIndex, append the options to the full path of your installed
+binary followed by `setup`. For npm, append the same options directly to
+your verified `node -- "<absolute setup-wrapper.js>"` command above.
+
+| Task | Setup options |
+| --- | --- |
+| Check the current configuration | `--check` |
+| Select local Qwen3 on CPU | `--embedding qwen3 --cpu` |
+| Select managed EmbeddingGemma2 on Linux with the official CPU runtime | `--embedding embeddinggemma2 --download-llama cpu --gpu-layers 0` |
+| Select managed EmbeddingGemma2 on Linux with an existing runtime | `--embedding embeddinggemma2 --llama-server "/absolute/path/to/llama-server" --gpu-layers 0` |
+| Use an existing inference endpoint | `--embedding remote --embedding-endpoint http://127.0.0.1:9000/v1 --embedding-model your-served-model` |
 
 ONNX `--cpu`/`--gpu amd|nvidia` selects a local execution provider; llama.cpp
 `--gpu-layers` controls managed offload independently. Official runtime backends
@@ -213,9 +254,10 @@ leaves calls and results untouched — and ships off by default.
 1. **Build with the feature**: `cargo install leindex` already includes it —
    `system-one` is a member of `full`, the default feature set. Explicitly
    naming `--features system-one` is harmless if you prefer to be obvious.
-   `leindex setup --check` reports `build (system-one feature): yes`.
-2. **Provision a decision model.** `leindex setup --system-one` writes the
-   `[system_one]` section and, for the default `laya` provider, asks which
+   Run setup with `--check` to see `build (system-one feature): yes`.
+2. **Provision a decision model.** Run setup with `--system-one` using the
+   command for your installation above. It writes the `[system_one]`
+   section and, for the default `laya` provider, asks which
    Laya backend to use: `external` (the fresh-install default) prompts for
    an existing HTTP endpoint, with optional model and `api_key_env` values
    (empty = provider default / no key); `managed` (explicit choice, Linux)
@@ -230,7 +272,7 @@ leaves calls and results untouched — and ships off by default.
    `export LEINDEX_FEATURE_SYSTEM_ONE=1` (and set the same variable in your
    MCP client's `env` block). Configuring `[system_one]` alone never enables
    the gate.
-4. **Verify**: `leindex setup --check` reports the gate `active` with
+4. **Verify**: Run setup with `--check` and look for the gate `active` with
    `probe: provider answered`. The probe sends a real decision request
    (timeout: `system_one.timeout_ms`). `--check` never starts the managed
    service: start it beforehand or the probe fails, even with
@@ -242,7 +284,7 @@ log only —/`enforce`), `pre_gate`, `post_gate`, `timeout_ms`, and the
 [`leindex.toml.example`](https://github.com/scooter-lacroix/LeIndex/blob/master/leindex.toml.example) and
 [`docs/NEURAL_SETUP.md`](https://github.com/scooter-lacroix/LeIndex/blob/master/docs/NEURAL_SETUP.md#configuration-and-system-one).
 
-Inspect or edit configuration without rerunning setup:
+With the standalone CLI, inspect or edit configuration without rerunning setup:
 
 ```bash
 leindex config path
@@ -256,7 +298,7 @@ leindex config validate
 Values passed to `config set` are TOML; strings need the inner double quotes.
 Store API-key environment variable names, never credentials, in shared config.
 
-**Index and search:**
+**Index and search with the standalone CLI:**
 
 ```bash
 leindex index /path/to/project     # ~seconds; re-indexes are delta-priced
