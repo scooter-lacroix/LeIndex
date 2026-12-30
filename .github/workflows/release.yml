@@ -235,7 +235,7 @@ jobs:
           # pins the platform tag its target wheel actually uses, so
           # `pip download --platform` matches a real distribution.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             asset_name: linux-x86_64
             ort_package: onnxruntime-migraphx
             ort_platform: manylinux_2_34_x86_64
@@ -389,10 +389,18 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare verified Blood compiler for Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood="$(bash scripts/prepare-blood-toolchain.sh "$RUNNER_TEMP/leindex-blood")"
+          printf 'BLOOD_CC=%s\nLEINDEX_BLOOD=%s\n' "$(command -v clang-18)" "$blood" >> "$GITHUB_ENV"
+
       - name: Build release binaries
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p leindex --bins --features leindex/onnx
+        run: cargo build --locked --release --target ${{ matrix.target }} -p leindex --bins --features leindex/onnx
 
       - name: Strip binaries (Linux/macOS)
         if: runner.os != 'Windows'
@@ -475,6 +483,12 @@ jobs:
           cp "target/${{ matrix.target }}/release/leindex${EXT}" "$BUNDLE_DIR/bin/leindex${EXT}"
           if [[ "$RUNNER_OS" != "Windows" ]]; then
             cp "target/${{ matrix.target }}/release/leindexd" "$BUNDLE_DIR/bin/leindexd"
+          fi
+
+          if [[ "${{ matrix.asset_name }}" == "linux-x86_64" ]]; then
+            mkdir -p "$BUNDLE_DIR/licenses/blood"
+            cp native/blood/licenses/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} \
+              "$BUNDLE_DIR/licenses/blood/"
           fi
 
           # ── Copy ORT runtime libraries into lib/ ──
@@ -637,7 +651,7 @@ jobs:
           # ── Per-file SHA256 checksums inside the bundle ──
           # VAL-RELEASE-009: a top-level SHA256SUMS is generated at the
           # release level (covering each archive), AND each bundle
-          # carries a per-file checksum manifest covering bin/ and lib/ so
+          # carries a per-file checksum manifest covering bin/, lib/, and included notices so
           # end users can verify any single artifact. This is
           # generated BEFORE archiving so it ships inside the tarball.
           #
@@ -653,12 +667,14 @@ jobs:
               fi
             }
             : > checksums.sha256
+            inputs=(bin lib)
+            if [[ -d licenses ]]; then inputs+=(licenses); fi
             while IFS= read -r file; do
               if [[ "$file" == "checksums.sha256" ]]; then
                 continue
               fi
               checksum_file "$file" >> checksums.sha256
-            done < <(find bin lib -type f | LC_ALL=C sort)
+            done < <(find "${inputs[@]}" -type f | LC_ALL=C sort)
           )
           echo "Bundle checksums.sha256:"
           cat "$BUNDLE_DIR/checksums.sha256"
@@ -668,6 +684,12 @@ jobs:
             7z a -tzip "${BUNDLE_DIR}.zip" "$BUNDLE_DIR"
           else
             tar czf "${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR"
+            if [[ "${{ matrix.asset_name }}" == "linux-x86_64" ]]; then
+              for notice in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+                tar -xOf "${BUNDLE_DIR}.tar.gz" "$BUNDLE_DIR/licenses/blood/$notice" \
+                  | cmp - "native/blood/licenses/$notice"
+              done
+            fi
           fi
           echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
 

@@ -5,6 +5,10 @@
 //! pass applies the exact case rule). Non-ASCII bytes are kept as-is, which
 //! makes UTF-8 text searchable byte-wise without a decode step.
 
+#[cfg(leindex_blood_kernels)]
+#[path = "trigram_blood.rs"]
+mod blood;
+
 /// Three folded bytes packed into the low 24 bits.
 pub type Trigram = u32;
 
@@ -83,6 +87,15 @@ impl Extractor {
             return self.touched.clone();
         }
         let seen = self.seen.get_or_insert_with(|| vec![0; TRIGRAM_SPACE / 64]);
+        #[cfg(leindex_blood_kernels)]
+        let data = match blood::distinct(data, seen, &mut self.touched) {
+            blood::Extraction::Complete => {
+                self.touched.sort_unstable();
+                return self.touched.clone();
+            }
+            blood::Extraction::Resume(start) => &data[start..],
+            blood::Extraction::Rust => data,
+        };
         for w in data.windows(3) {
             let t = pack(w[0], w[1], w[2]);
             let (word, bit) = ((t >> 6) as usize, 1u64 << (t & 63));

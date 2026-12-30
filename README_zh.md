@@ -8,9 +8,9 @@
 [![MCP Server](https://img.shields.io/badge/MCP-Server-blue?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Tests](https://img.shields.io/badge/Tests-339%2F339-passing-success?style=for-the-badge)](https://github.com/scooter-lacroix/leindex)
 [![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.2.1-blue?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-2.5.0-blue?style=for-the-badge)](CHANGELOG.md)
 
-**纯 Rust 代码搜索与分析引擎**
+**以 Rust 为核心的代码搜索与分析引擎**
 
 *高速语义代码搜索，结合零拷贝解析、PDG 分析、重力式遍历与智能内存管理。*
 
@@ -20,7 +20,7 @@
 
 ## LeIndex 是什么？
 
-**LeIndex** 是一个 **纯 Rust** 的代码搜索与分析系统。它将零拷贝解析、语义理解与高效存储组合在一起，用于快速理解大型代码库。
+**LeIndex** 是一个 **以 Rust 为核心** 的代码搜索与分析系统。它将零拷贝解析、语义理解与高效存储组合在一起，用于快速理解大型代码库。
 
 ### 核心能力
 
@@ -52,7 +52,7 @@ LeIndex 由 5 个生产可用 Rust crate 组成：
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-│                             LeIndex 2.2.1 Architecture                                 │
+│                             LeIndex 2.5.0 Architecture                                 │
 ├─────────────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                         │
 │  ┌──────────────────────┐  ┌──────────────────────┐                                     │
@@ -149,7 +149,7 @@ cargo build --release --bins
 
 ```bash
 leindex --version
-# Output: leindex 2.2.1
+# Output: leindex 2.5.0
 ```
 
 ### 基本使用

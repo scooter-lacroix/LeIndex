@@ -1,0 +1,246 @@
+name: Blood hybrid parity and resource proof
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/blood-hybrid-proof.yml
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - native/blood/**
+      - src/search/textsearch/**
+      - examples/blood_hybrid_probe.rs
+      - scripts/check-blood-hybrid.py
+      - scripts/check-passive-first-query-rss.py
+      - scripts/blood-hybrid-meter.c
+      - scripts/prepare-blood-toolchain.sh
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.verification-target
+      CARGO_TERM_COLOR: never
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      RAYON_NUM_THREADS: '2'
+      LEINDEX_FIND_THREADS: '2'
+    steps:
+      - name: Checkout candidate and exact base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Checkout base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .verification-base
+          persist-credentials: false
+      - name: Set up pinned Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.101.0'
+          components: rustfmt, clippy
+      - name: Record provenance and verify package inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 proof-output
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C .verification-base rev-parse HEAD)" = "$BASE_SHA"
+          {
+            printf 'head=%s\nbase=%s\nrun=%s\n' "$HEAD_SHA" "$BASE_SHA" "$GITHUB_RUN_ID"
+            git rev-parse HEAD^{tree}
+            rustc -Vv
+            cargo -V
+            clang-18 --version
+            cc --version
+            uname -a
+            lscpu
+            sha256sum native/blood/*.blood build.rs Cargo.lock scripts/blood-hybrid-meter.c
+          } > proof-output/provenance.txt
+          cargo package --locked --allow-dirty --list > proof-output/cargo-package-list.txt
+          grep -Fqx native/blood/package.blood proof-output/cargo-package-list.txt
+          grep -Fqx native/blood/trigrams.blood proof-output/cargo-package-list.txt
+          grep -Fqx native/blood/build.rs proof-output/cargo-package-list.txt
+          for notice in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            grep -Fqx "native/blood/licenses/$notice" proof-output/cargo-package-list.txt
+          done
+          sha256sum native/blood/licenses/* >> proof-output/provenance.txt
+          cargo fmt --all --check
+      - name: Verify Rust-only branch and build exact Rust base
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features minimal --lib search::textsearch \
+            2>&1 | tee proof-output/rust-only-tests.log
+          cp examples/blood_hybrid_probe.rs .verification-base/examples/
+          (cd .verification-base; cargo build --locked --release --no-default-features \
+            --features minimal --example blood_hybrid_probe) 2>&1 | tee proof-output/base-build.log
+          cp "$CARGO_TARGET_DIR/release/examples/blood_hybrid_probe" "$RUNNER_TEMP/leindex-master-probe"
+      - name: Fetch verified Blood compiler and check native branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLOOD_CC="$(command -v clang-18)"
+          export LEINDEX_BLOOD="$(bash scripts/prepare-blood-toolchain.sh "$RUNNER_TEMP/leindex-blood")"
+          {
+            "$LEINDEX_BLOOD" --version
+            sha256sum "$LEINDEX_BLOOD"
+          } >> proof-output/provenance.txt
+          LEINDEX_USE_BLOOD=1 cargo test --locked --no-default-features --features minimal --lib search::textsearch \
+            2>&1 | tee proof-output/native-tests.log
+          grep -F 'test_blood_matches_bytes_and_cleans_scratch_between_calls ... ok' proof-output/native-tests.log
+          cargo build --locked --release --no-default-features --features minimal \
+            --example blood_hybrid_probe 2>&1 | tee proof-output/candidate-build.log
+          cp "$CARGO_TARGET_DIR/release/examples/blood_hybrid_probe" "$RUNNER_TEMP/leindex-candidate-probe"
+      - name: Measure exact before/after witnesses and resource use
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check-blood-hybrid.py --baseline "$RUNNER_TEMP/leindex-master-probe" \
+            --candidate "$RUNNER_TEMP/leindex-candidate-probe" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+            --output proof-output/compare
+          (cd proof-output; sha256sum -- provenance.txt *.log compare/proof.json > SHA256SUMS)
+      - name: Upload proof and raw observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: leindex-hybrid-${{ github.event.pull_request.head.sha }}
+          path: |
+            proof-output/*.log
+            proof-output/*.txt
+            proof-output/SHA256SUMS
+            proof-output/compare/*.json
+            proof-output/compare/*.stderr
+          if-no-files-found: error
+
+  passive-first-query-rss:
+    # Match the OS release of the original failed Memory Budget run. The
+    # hosted runner image revision/kernel are movable; record both below.
+    # This diagnostic is intentionally independent of the generic gate.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.rss-target
+      CARGO_TERM_COLOR: never
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Checkout exact base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .rss-base
+          persist-credentials: false
+      - name: Pin Rust to the observed failed run's compiler
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.101.0'
+      - name: Verify checkout, fixture and compiler provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 rss-proof
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C .rss-base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD:tests/fixtures/memcheck/small_repo)" = \
+               "$(git -C .rss-base rev-parse HEAD:tests/fixtures/memcheck/small_repo)"
+          cmp docs/memory/baselines/small_repo/query_suite_cold.json \
+              .rss-base/docs/memory/baselines/small_repo/query_suite_cold.json
+          python3 - <<'PY' > rss-proof/versions.json
+          import json, tomllib
+          from pathlib import Path
+          def read(path):
+              return tomllib.loads(Path(path).read_text())
+          base = read(".rss-base/Cargo.toml")["package"]["version"]
+          head = read("Cargo.toml")["package"]["version"]
+          left = read(".rss-base/Cargo.lock")
+          right = read("Cargo.lock")
+          for lock in (left, right):
+              pkg, = [p for p in lock["package"] if p["name"] == "leindex" and "source" not in p]
+              pkg["version"] = "<workspace-version>"
+          if left != right:
+              raise SystemExit("different locked dependencies; matched diagnostic invalid")
+          print(json.dumps({"base": base, "head": head}))
+          PY
+          {
+            printf 'head=%s\nbase=%s\nrun=%s\nattempt=%s\n' "$HEAD_SHA" "$BASE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'head_tree=%s\nbase_tree=%s\n' "$(git rev-parse HEAD^{tree})" "$(git -C .rss-base rev-parse HEAD^{tree})"
+            printf 'fixture_tree=%s\n' "$(git rev-parse HEAD:tests/fixtures/memcheck/small_repo)"
+            printf 'runner_label=ubuntu-26.04\nrunner_image_os=%s\nrunner_image_version=%s\n' "${ImageOS:-unreported}" "${ImageVersion:-unreported}"
+            cat /etc/os-release
+            uname -a
+            lscpu
+            rustc -Vv
+            cargo -V
+            cc --version
+            ldd --version
+            sha256sum Cargo.lock .rss-base/Cargo.lock Cargo.toml .rss-base/Cargo.toml \
+              scripts/check-passive-first-query-rss.py scripts/blood-hybrid-meter.c \
+              docs/memory/baselines/small_repo/query_suite_cold.json
+          } > rss-proof/provenance.txt
+          test "$(rustc --version | cut -d ' ' -f 2)" = '1.101.0'
+          grep -Fx 'VERSION_ID="26.04"' /etc/os-release
+      - name: Build exact default-feature Rust-only base and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LEINDEX_BLOOD BLOOD_CC
+          mkdir -m 0700 "$RUNNER_TEMP/leindex-rss-builds"
+          # Same locked default-feature release command, target directory,
+          # compiler and machine. No deployment or provider startup.
+          printf '%s\n' 'cargo build --locked --release --bin leindex' > rss-proof/build-command.txt
+          (cd .rss-base; cargo build --locked --release --bin leindex) 2>&1 | tee rss-proof/base-build.log
+          cp "$CARGO_TARGET_DIR/release/leindex" "$RUNNER_TEMP/leindex-rss-builds/base"
+          cargo build --locked --release --bin leindex 2>&1 | tee rss-proof/candidate-build.log
+          cp "$CARGO_TARGET_DIR/release/leindex" "$RUNNER_TEMP/leindex-rss-builds/candidate"
+          sha256sum "$RUNNER_TEMP/leindex-rss-builds/"{base,candidate} >> rss-proof/provenance.txt
+          readelf -d "$RUNNER_TEMP/leindex-rss-builds/base" > rss-proof/base-elf.txt
+          readelf -d "$RUNNER_TEMP/leindex-rss-builds/candidate" > rss-proof/candidate-elf.txt
+          cc -std=c11 -O2 -Wall -Wextra -Werror scripts/blood-hybrid-meter.c -o "$RUNNER_TEMP/leindex-rss-builds/meter"
+          sha256sum "$RUNNER_TEMP/leindex-rss-builds/meter" >> rss-proof/provenance.txt
+      - name: Measure only the canonical passive first-query diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_version="$(python3 -c 'import json; print(json.load(open("rss-proof/versions.json"))["base"])')"
+          head_version="$(python3 -c 'import json; print(json.load(open("rss-proof/versions.json"))["head"])')"
+          python3 scripts/check-passive-first-query-rss.py \
+            --baseline "$RUNNER_TEMP/leindex-rss-builds/base" --candidate "$RUNNER_TEMP/leindex-rss-builds/candidate" \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --base-version "$base_version" --head-version "$head_version" \
+            --base-fixture .rss-base/tests/fixtures/memcheck/small_repo --head-fixture tests/fixtures/memcheck/small_repo \
+            --base-budget .rss-base/docs/memory/baselines/small_repo/query_suite_cold.json \
+            --head-budget docs/memory/baselines/small_repo/query_suite_cold.json \
+            --meter "$RUNNER_TEMP/leindex-rss-builds/meter" --output rss-proof/measurements \
+            --scratch-root "$RUNNER_TEMP" \
+            --rounds 30 --control-rounds 18 2>&1 | tee rss-proof/summary.txt
+          test -s rss-proof/measurements/diagnostic.json
+          test -s rss-proof/measurements/raw.jsonl
+          test -s rss-proof/measurements/raw.csv
+      - name: Hash all diagnostic receipts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p rss-proof
+          (cd rss-proof; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+      - name: Upload raw diagnostic evidence (not a Memory Budget pass)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: leindex-passive-rss-${{ github.event.pull_request.head.sha }}
+          path: rss-proof/
+          if-no-files-found: error
