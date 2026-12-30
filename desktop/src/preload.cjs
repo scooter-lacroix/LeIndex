@@ -2,7 +2,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const names = ['info','chooseProject','chooseEngine','openRecent','forgetRecent','list','read',
   'preview','save','undo','index','cancelIndex','cancelQuery','status','search','map','symbol',
-  'impact','fileSummary','diagnostics','agentConfig','copyAgentConfig'];
+  'impact','fileSummary','readSymbol','nodeContext','deep','phase','renamePreview','renameApply','renameUndo','diagnostics','agentConfig','copyAgentConfig'];
 const exposed = Object.fromEntries(names.map(name => [name, async data => {
   const result = await ipcRenderer.invoke('desktop:call', name, data);
   if (!result.ok) throw Error(result.error);

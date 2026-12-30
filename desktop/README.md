@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
-# LeIndex Desktop
+# LeIndex Desktop 0.2.0
 
-A local desktop companion to the LeIndex CLI. Open a project, browse code, build a local index, search it, trace callers and callees, inspect impact, and review changes before saving them. Desktop does not replace the CLI or install anything into your coding agent.
+A local desktop companion to the LeIndex CLI. Open a project, browse code, build a local index, search it, trace callers and callees, inspect impact, view contextual evidence, and review single-file and multi-file changes before saving them. Desktop does not replace the CLI or install anything into your coding agent.
 
 ## Run it
 
@@ -11,7 +11,8 @@ A local desktop companion to the LeIndex CLI. Open a project, browse code, build
 2. In Desktop, use **Settings → Choose executable** if the engine is not already detected. Select the installed **leindex** (or **leindex.exe** on Windows) from a source you trust.
 3. Choose **Open project**. Source browsing works before indexing. Choose **Build index** for ranked search, map, and graph features.
 4. Open a search hit or file. Choose **Edit file → Review diff → Save reviewed changes**, and confirm in the native dialog. Refresh the index to include the edit. **Undo last save** restores the previous bytes only if the file has not changed outside Desktop.
-5. In **Agent setup**, copy the local MCP configuration into a client that accepts **mcpServers** JSON. This is not a permission grant: configure the client to allow only the tools you actually want it to use.
+5. Use **Analysis** for bounded code evidence or a five-phase snapshot. From **Graph**, inspect a declaration or expand native graph context. For a graph-wide rename, review every affected file and apply only after native validation permits it.
+6. In **Agent setup**, copy the local MCP configuration into a client that accepts **mcpServers** JSON. This is not a permission grant: configure the client to allow only the tools you actually want it to use.
 
 Opening a project is explicit. Desktop remembers up to eight selected folders on this device; the **×** beside a recent project forgets it without deleting anything.
 
@@ -51,15 +52,18 @@ Desktop uses a Chromium/Electron window and constrained IPC. Tauri 2 was conside
 | Source files and symbols | Bounded local file operations; **leindex_explore file_summary** | Existing UTF-8 files and source jumps from search. Engine hits are filtered to the selected workspace. |
 | Project map | **leindex_explore project_map** | Indexed file inventory, dependency counts, top symbols, and paging. Not a whole-project graph. |
 | Relationship graph | **leindex_explore symbol_lookup** | Symbol-centered directed graph and actual caller/callee lists. Large relationship sets are bounded. |
+| Declaration and node context | **leindex_explore read_symbol / context** | Validates the selected file and exact native node. Shows source, typed relationships and path-filtered context-ranked locations. Does not render unfiltered raw context text. |
+| Deep evidence | **leindex_analyze deep** | Local ranked snippets plus dependency traversal. Context is input for retrieval, not a prompt sent to a hosted model. No generated answer is claimed. |
+| Five-phase report | **leindex_analyze phase** | All/one phase, optional file/dir, copied safe source only. Packages a bounded snapshot outside the workspace, then deletes it. The CLI's native phase operation can write its analysis index; the snapshot prevents that from modifying the original. |
 | Change impact | **leindex_analyze impact** | Read-only influence for modify/delete/rename. Refuses a different resolved definition. Doesn't make the change. |
-| Review, save, undo | Desktop-contained local file I/O | Single existing text file, complete diff, native confirmation, stale revision rejection, atomic replacement. Last save only. No agent batch apply/rename or new-file creation. |
+| Review, save, undo | Desktop-contained local file I/O | Single existing text file, complete diff, native confirmation, stale revision rejection, atomic replacement. Last save only. No generic agent batch apply or new-file creation. |
+| Multi-file rename | **leindex_edit rename**, preview only; Desktop writes exact bounded reviewed bytes | Unique current definition, native graph-selected files and validator, whole-word matching (not AST-only), complete verified diffs, explicit native apply/undo confirmation. A matching generation and complete checked live source inventory are required. Rejected/ambiguous or stale plans cannot apply. Each file is replaced atomically; checks and rollback do not claim a filesystem transaction across files. |
 | Settings and diagnostics | Engine **--version**; **leindex_analyze diagnostics** | Chooses a trusted executable and shows real engine details. No model installation or service config. |
 | Coding agent setup | **leindex mcp --project** | Copyable local config, no agent installation, sign-in, automatic config mutation or remote proxy. |
 | CLI-only | **analyze / context / phase / tools / serve / dashboard / cleanup / retention / storage / setup / daemon / services / config / tui** | Not wrappers around these commands. Search, status, impact and diagnostics use MCP counterparts above. Other commands remain available in the CLI. |
-| MCP-only: Explore | Advanced regex/options, external path find, read_symbol, context | Intentionally excluded or not wired in the preview. Source reading is local Desktop I/O. |
-| MCP-only: Analyze | deep and phase | Not wired in the preview. |
+| MCP-only: Explore | Advanced regex/options and external-path find | Intentionally excluded. Unrestricted agent file reads are not exposed. |
 | MCP-only: Manage | global projects, evict, lease, cleanup, run, how_to_test | Not exposed. Arbitrary command execution is intentionally excluded. |
-| MCP-only: Edit | preview/apply batches, semantic rename/write, syntax/build validation | Not exposed through the agent router in Desktop. Single-file Desktop edits do not run scripts. |
+| MCP-only: Edit | Arbitrary batch preview/apply edits, file creation/write, package build validation | Not exposed through the agent router in Desktop. Desktop uses native rename preview and validation only; writes are local reviewed operations. |
 | MCP-only: Git | status, diff, log, show, blame, branch, remote, add, commit, checkout, stash, tag, merge, rebase, push, reset, force | No Git control surface in this preview. Desktop doesn't modify Git history. |
 
 ## Files and limits
@@ -67,5 +71,6 @@ Desktop uses a Chromium/Electron window and constrained IPC. Tauri 2 was conside
 - Desktop uses its own engine profile, with neural/remote search, background watching, automatic indexing, precision helpers, and telemetry integrations disabled. It doesn't inherit provider tokens, custom loaders, or Git credentials from the launcher environment. These are app safeguards, not a network jail for a third-party executable.
 - Use trusted installations and trusted local projects. Desktop shares only the normal **in-project .leindex** store. It neither operates on nor migrates a CLI fallback index from a separate location. If you already use a fallback or neural/fragment index, keep managing it with your configured CLI. On explicit Build, Desktop creates the in-project metadata directory, if missing, before allowing LeIndex to choose any fallback. It refuses offline refresh for neural/fragment or unrecognized generation formats. Do not refresh with Desktop while another process is actively writing the same index.
 - Desktop checks stored metadata links/special entries recursively before starting a new engine session or index writer (up to 12 metadata levels and 125,000 entries). Browse/edit rejects links, builds/caches, hidden paths, common credential filenames, malformed UTF-8, and files above 512 KiB. It preserves uniform LF/CRLF and UTF-8 BOMs; mixed line endings are read-only. Linux writes anchor the parent descriptor and repeat path/revision checks; other platforms recheck identity, rather than sandboxing against hostile local processes that can race operations. The LeIndex scanner still follows its own source ignore configuration. The Desktop file filter is not a secret finder.
+- Five-phase runs copy only browseable source into an isolated temporary directory (240 files, 24 MiB, 2,400 entries examined, no symlinks or dotted paths). Results may differ from the full checkout or CLI ignore set, depending on the scope/limits and copied snapshot. Batches are capped at 20 files, 4 MiB of source and 1 MiB of displayed diffs. Rename verifies the source before and after indexing, proves the complete indexed file set is inspectable, refuses unreviewed whole-word references, and checks the generation and all eligible source bytes again before and after the rename. Projects outside the rename bounds (2,600 eligible files, 10,000 entries examined, 64 MiB) retain search and ordinary editing but cannot use that rename path. Rollback only restores a file while its post-write revision is still intact. These checks do not replace exclusive access against external writers.
 - If the CLI or another agent updates the index, reopen the folder to restart Desktop's MCP session. Desktop doesn't change your CLI installation or its configuration. Undo is available only for the last Desktop save in the session and refuses external changes.
 - New companion files use the scoped [MITNC-1.0 notice](LICENSE). Existing LeIndex files, dependencies, bundled runtime and third-party files retain their original terms.

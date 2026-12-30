@@ -108,7 +108,7 @@ class Mcp {
     this.child.once('close', code => this.fail(Error('LeIndex MCP disconnected (exit ' + code + '). Please retry.')));
     this.ready = this.call('initialize', {
       protocolVersion: '2024-11-05', capabilities: {},
-      clientInfo: { name: 'leindex-desktop', version: '0.1.0' }
+      clientInfo: { name: 'leindex-desktop', version: '0.2.0' }
     }, 12000).then(result => {
       if (result?.serverInfo?.name !== 'leindex' || result.protocolVersion !== '2024-11-05')
         throw Error('The configured program did not identify as a compatible LeIndex MCP server.');

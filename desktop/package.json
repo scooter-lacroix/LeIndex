@@ -1,6 +1,6 @@
 {
   "name": "leindex-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Native desktop companion for the LeIndex CLI and MCP engine",
   "license": "SEE LICENSE IN LICENSE",
@@ -12,15 +12,39 @@
     "build:dir": "electron-builder --dir",
     "build": "electron-builder"
   },
-  "dependencies": {"diff": "8.0.4"},
-  "devDependencies": {"electron": "42.2.0", "electron-builder": "26.9.0"},
+  "dependencies": {
+    "diff": "8.0.4"
+  },
+  "devDependencies": {
+    "electron": "42.2.0",
+    "electron-builder": "26.9.0"
+  },
   "build": {
     "appId": "com.leindex.desktop",
     "productName": "LeIndex Desktop",
-    "files": ["src/**","LICENSE","package.json"],
+    "files": [
+      "src/**",
+      "LICENSE",
+      "package.json"
+    ],
     "artifactName": "LeIndex-Desktop-${version}-${os}-${arch}.${ext}",
-    "linux": {"target": ["AppImage"], "category":"Development","maintainer":"LeIndex Contributors"},
-    "mac": {"target": ["dmg"],"category":"public.app-category.developer-tools"},
-    "win": {"target": ["nsis"]}
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development",
+      "maintainer": "LeIndex Contributors"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    }
   }
 }

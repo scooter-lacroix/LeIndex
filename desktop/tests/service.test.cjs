@@ -229,3 +229,142 @@ test('canceling during the first request preflight cannot spawn a late MCP child
     } finally {release();fs.lstat=lstat;}
     assert.equal((await invoke('status')).count,3);
   });
+
+test('actual symbol detail, graph context, and deep evidence stay in the selected project',
+  {skip:!binary && 'Set LEINDEX_TEST_BINARY',timeout:30000},async t=>{
+    const {invoke}=await fixture(t);
+    await invoke('index');
+    const symbol=await invoke('readSymbol',{symbol:'inventory_total',path:'src/inventory.py'});
+    assert.match(symbol.code,/return sum\(items\)/);
+    assert.equal(symbol.first,1);
+    assert.equal(symbol.last,3);
+    assert.ok(symbol.callers.some(row=>row.name==='combined_inventory'&&row.path==='src/inventory.py'));
+    await assert.rejects(invoke('readSymbol',{symbol:'inventory_total',path:'src/report.py'}));
+    const context=await invoke('nodeContext',{symbol:'inventory_total',path:'src/inventory.py'});
+    assert.ok(context.tokens>0);
+    assert.ok(context.related.some(row=>row.name==='inventory_total'));
+    assert.ok(context.related.every(row=>row.path.startsWith('src/')));
+    const deep=await invoke('deep',{query:'How is the warehouse inventory total computed?'});
+    assert.ok(deep.items.some(row=>row.name==='inventory_total'&&row.code.includes('sum(items)')));
+    assert.ok(deep.items.every(row=>!row.path.startsWith('/')&&!row.path.includes('..')));
+  });
+
+test('native phase analysis runs on a bounded copy and never changes original source or index files',
+  {skip:!binary && 'Set LEINDEX_TEST_BINARY',timeout:35000},async t=>{
+    const {root,svc,invoke}=await fixture(t);
+    await invoke('index');
+    const files=['.leindex/CURRENT','.leindex/leindex.db','src/inventory.py','src/report.py','spec/test_inventory.py'];
+    const before=await Promise.all(files.map(filename=>fs.readFile(path.join(root,filename))));
+    const phase=await invoke('phase',{phase:'all'});
+    assert.deepEqual(phase.steps,[1,2,3,4,5]);
+    assert.equal(phase.copied,3);
+    assert.equal(phase.parse.files,3);
+    assert.ok(phase.hotspots.some(row=>row.path==='src/inventory.py'));
+    assert.ok(phase.recommendations.length>0);
+    assert.ok(!JSON.stringify(phase).includes('phase-snapshots'));
+    const focused=await invoke('phase',{phase:'all',scope:'src/report.py'});
+    assert.equal(focused.copied,1);
+    assert.equal(focused.parse.files,1);
+    assert.ok(focused.entries.some(row=>row.path==='src/report.py'&&row.name==='report_inventory'));
+    await assert.rejects(invoke('phase',{scope:'../outside'}));
+    await assert.rejects(fs.stat(path.join(root,'src','.leindex')),{code:'ENOENT'});
+    assert.deepEqual(await Promise.all(files.map(filename=>fs.readFile(path.join(root,filename)))),before);
+    assert.deepEqual(await fs.readdir(path.join(svc.profile,'phase-snapshots')),[]);
+  });
+
+test('real two-file rename validates, previews, confirms, reindexes, and undoes without using native apply',
+  {skip:!binary&&'Set LEINDEX_TEST_BINARY',timeout:35000},async t=>{
+    const {svc,dir,invoke}=await fixture(t);
+    const root=path.join(dir,'go-package');
+    await fs.cp(path.join(__dirname,'fixtures','rename-go'),root,{recursive:true});
+    execFileSync('git',['init','--quiet'],{cwd:root});
+    execFileSync('git',['add','--','warehouse.go','report.go'],{cwd:root});
+    await svc.open(root);
+    await invoke('index');
+    const originals=await Promise.all(['report.go','warehouse.go'].map(f=>fs.readFile(path.join(root,f),'utf8')));
+    await assert.rejects(invoke('renamePreview',{symbol:'stockTotal',newName:'reportTotal',path:'warehouse.go'}),/conflict/i);
+    await assert.rejects(invoke('renamePreview',{symbol:'stockTotal',newName:'countInventory',path:'report.go'}),/exactly one current definition/i);
+    const review=await invoke('renamePreview',{symbol:'stockTotal',newName:'countInventory',path:'warehouse.go'});
+    assert.equal(review.accepted,true,JSON.stringify(review.diagnostics));
+    assert.ok(review.diagnostics.some(row=>row.kind==='Change'&&row.message.includes('countInventory')));
+    assert.deepEqual(review.files.map(row=>row.path),['report.go','warehouse.go']);
+    assert.ok(review.files.every(row=>row.diff.includes('countInventory')));
+    assert.deepEqual(await Promise.all(['report.go','warehouse.go'].map(f=>fs.readFile(path.join(root,f),'utf8'))),originals);
+    assert.deepEqual(await invoke('renameApply',{token:review.token},async()=>false),{canceled:true});
+    const applied=await invoke('renameApply',{token:review.token},async()=>true);
+    assert.deepEqual(applied.paths,['report.go','warehouse.go']);
+    assert.equal(svc.info().dirty,true);
+    assert.equal(svc.info().canUndoRename,true);
+    assert.match(await fs.readFile(path.join(root,'report.go'),'utf8'),/return countInventory\(6\)/);
+    assert.match(await fs.readFile(path.join(root,'warehouse.go'),'utf8'),/func countInventory/);
+    await assert.rejects(invoke('renameApply',{token:review.token},async()=>true),/preview.*again/i);
+    await invoke('index');
+    assert.equal((await invoke('symbol',{symbol:'countInventory'})).definition.path,'warehouse.go');
+    await assert.rejects(invoke('symbol',{symbol:'stockTotal'}),/not found/i);
+    await invoke('renameUndo',{},async()=>true);
+    assert.deepEqual(await Promise.all(['report.go','warehouse.go'].map(f=>fs.readFile(path.join(root,f),'utf8'))),originals);
+    await invoke('index');
+    assert.equal((await invoke('symbol',{symbol:'stockTotal'})).definition.path,'warehouse.go');
+  });
+
+test('the actual engine’s rejected Python rename is viewable but cannot be written',
+  {skip:!binary&&'Set LEINDEX_TEST_BINARY',timeout:30000},async t=>{
+    const {root,invoke}=await fixture(t);
+    await invoke('index');
+    const f=path.join(root,'src','inventory.py'),original=await fs.readFile(f,'utf8');
+    const review=await invoke('renamePreview',{symbol:'combined_inventory',newName:'combine_amounts',path:'src/inventory.py'});
+    assert.equal(review.accepted,false);
+    assert.equal(review.token,null);
+    assert.equal(review.files.length,2);
+    assert.ok(review.diagnostics.some(row=>row.kind==='Reference'));
+    await assert.rejects(invoke('renameApply',{token:null},async()=>true),/preview.*again/i);
+    assert.equal(await fs.readFile(f,'utf8'),original);
+  });
+
+test('adding an unreviewed caller during the confirmation invalidates the entire real rename',
+  {skip:!binary&&'Set LEINDEX_TEST_BINARY',timeout:35000},async t=>{
+    const {svc,dir,invoke}=await fixture(t);
+    const root=path.join(dir,'late-caller');
+    await fs.cp(path.join(__dirname,'fixtures','rename-go'),root,{recursive:true});
+    execFileSync('git',['init','--quiet'],{cwd:root});
+    execFileSync('git',['add','--','warehouse.go','report.go'],{cwd:root});
+    await svc.open(root);
+    await invoke('index');
+    assert.equal(svc.info().renameReady,true);
+    const files=['report.go','warehouse.go'];
+    const original=await Promise.all(files.map(f=>fs.readFile(path.join(root,f),'utf8')));
+    const review=await invoke('renamePreview',{symbol:'stockTotal',newName:'countInventory',path:'warehouse.go'});
+    assert.ok(review.accepted);
+    const third=path.join(root,'late.go');
+    const added='package inventory\n\nfunc lateCaller() int { return stockTotal(9) }\n';
+    await assert.rejects(invoke('renameApply',{token:review.token},async()=>{
+      await fs.writeFile(third,added);
+      return true;
+    }),/unreviewed project source changed/i);
+    assert.deepEqual(await Promise.all(files.map(f=>fs.readFile(path.join(root,f),'utf8'))),original);
+    assert.equal(await fs.readFile(third,'utf8'),added);
+    assert.equal(svc.info().renameReady,false);
+    await assert.rejects(invoke('renameApply',{token:review.token},async()=>true),/preview.*again/i);
+  });
+
+test('source changing during a real index run disables rename while indexing remains usable',
+  {skip:!binary&&'Set LEINDEX_TEST_BINARY',timeout:35000},async t=>{
+    let root, injected=false;
+    const {svc,dir,invoke}=await fixture(t,event=>{
+      if(root&&!injected&&event.message.startsWith('Starting')){
+        injected=true;
+        require('node:fs').writeFileSync(path.join(root,'during.go'),
+          'package inventory\n\nfunc duringIndex() int { return stockTotal(2) }\n');
+      }
+    });
+    root=path.join(dir,'changed-during-index');
+    await fs.cp(path.join(__dirname,'fixtures','rename-go'),root,{recursive:true});
+    execFileSync('git',['init','--quiet'],{cwd:root});
+    execFileSync('git',['add','--','warehouse.go','report.go'],{cwd:root});
+    await svc.open(root);
+    const indexed=await invoke('index');
+    assert.equal(indexed.completed,true);
+    assert.equal(indexed.renameReady,false);
+    assert.equal((await invoke('status')).usable,true);
+    await assert.rejects(invoke('renamePreview',{symbol:'stockTotal',newName:'countInventory',path:'warehouse.go'}),/checked desktop index/i);
+  });

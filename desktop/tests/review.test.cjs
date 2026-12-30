@@ -25,3 +25,19 @@ test('a diff returned after typing, reverting, reopening, or project switching i
   state.info.project.id='another';
   assert.equal(isCurrentDraft(state,reopened),false);
 });
+
+test('pending rename locks source edits and a later draft cannot be cleared by its result',async()=>{
+  const {isSourceLocked,canClearBatchDraft}=await import('../src/review-state.mjs');
+  const state={draftVersion:3,pending:new Set()};
+  const atConfirmation=state.draftVersion;
+  state.pending.add('renameApply');
+  assert.equal(isSourceLocked(state),true);
+  let release;
+  const confirmation=new Promise(resolve=>{release=resolve;});
+  const mayClear=confirmation.then(()=>canClearBatchDraft(state,atConfirmation));
+  state.draftVersion++;
+  release();
+  assert.equal(await mayClear,false);
+  state.pending.delete('renameApply');
+  assert.equal(isSourceLocked(state),false);
+});

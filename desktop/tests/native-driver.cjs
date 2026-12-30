@@ -60,6 +60,16 @@ app.once('browser-window-created',(_event,win)=>{
       await waitFor("document.querySelector('svg.relation-graph')?.textContent.includes('combined_inventory')");
       await exact('button','Analyze impact');
       await waitFor("document.body.innerText.includes('report_inventory')");
+      await exact('button','Expand context');
+      await waitFor("document.body.innerText.includes('Expanded symbol context')");
+      await click('button[data-view=analysis]');
+      await edit('input[placeholder="e.g. How is warehouse inventory computed?"]','How is the warehouse inventory total computed?');
+      await exact('button','Find evidence');
+      await waitFor("document.querySelector('.evidence-row pre')?.textContent.includes('sum(items)')");
+      await exact('button','Analyze snapshot');
+      await waitFor("document.body.innerText.includes('Snapshot: 3 files copied')");
+      await click('button[data-view=graph]');
+      await waitFor("document.querySelector('svg.relation-graph')?.textContent.includes('combined_inventory')");
       if(process.env.LEINDEX_DESKTOP_TEST_SCREENSHOT)
         await fs.writeFile(process.env.LEINDEX_DESKTOP_TEST_SCREENSHOT,(await win.capturePage()).toPNG());
       // Re-open a source, leave an unsaved draft, ask to close, first reject

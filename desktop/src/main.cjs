@@ -12,7 +12,7 @@ const FILES = new Map([
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; " +
   "connect-src 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
 const OPS = new Set(['info','openRecent','forgetRecent','list','read','preview','save','undo','index',
-  'cancelIndex','cancelQuery','status','search','map','symbol','impact','fileSummary','diagnostics','agentConfig']);
+  'cancelIndex','cancelQuery','status','search','map','symbol','impact','fileSummary','readSymbol','nodeContext','deep','phase','renamePreview','renameApply','renameUndo','diagnostics','agentConfig']);
 protocol.registerSchemesAsPrivileged([{ scheme: 'leindex', privileges: { standard: true, secure: true, corsEnabled: true, supportFetchAPI: true } }]);
 
 let win, service, dialogOpen = false;
@@ -23,7 +23,7 @@ async function guardedDialog(action) {
 }
 async function confirm(message, detail) {
   return guardedDialog(async () => (await dialog.showMessageBox(win, {
-    type: 'warning', title: 'LeIndex Desktop', message, detail: 'Project file: ' + detail,
+    type: 'warning', title: 'LeIndex Desktop', message, detail,
     buttons: ['Cancel', 'Confirm'], defaultId: 0, cancelId: 0, noLink: true,
   })).response === 1);
 }

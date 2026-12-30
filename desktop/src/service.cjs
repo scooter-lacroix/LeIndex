@@ -3,6 +3,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
+const { captureSource,fingerprint,generation,eligible } = require('./rename-inventory.cjs');
+const { namePair,planRename,commitBatch } = require('./rename.cjs');
+const { runPhaseSnapshot } = require('./phase.cjs');
 const { prepareProfile, processCall, verifyBinary, assertEngine, Mcp, engineEnv } = require('./engine.cjs');
 const { selectWorkspace, assertWorkspace, scanDirectory, readFile, relative, enginePath, Edits } = require('./workspace.cjs');
 
@@ -18,6 +21,7 @@ function option(value, options) {
 const integer = (value, fallback, max) => Number.isInteger(value) ? Math.max(0, Math.min(value, max)) : fallback;
 const toArray = value => Array.isArray(value) ? value : [];
 const str = (value, max = 4000) => typeof value === 'string' ? value.slice(0, max) : '';
+const distinct = items => [...new Map(items.map(x => [x.path+'\u0000'+x.name,x])).values()];
 const listStrings = arr => toArray(arr).filter(v => typeof v === 'string').slice(0, 100);
 
 async function eligiblePath(project, value, directories = false) {
@@ -160,6 +164,11 @@ class WorkspaceService {
   closed = false;
   mutation = null;
   indexAttempts = new Set();
+  phaseAbort = null;
+  renamePlan = null;
+  renameSequence = 0;
+  renameUndo = null;
+  renameBaseline = null;
 
   constructor(dir, onProgress = () => {}) {
     this.profile = path.join(dir, 'engine');
@@ -195,9 +204,11 @@ class WorkspaceService {
   info() {
     return { project: this.project && { name: this.project.name, root: this.project.root, id: this.project.id },
       engine: this.engine && { version: this.engine.version, path: this.engine.binary },
+      renameReady: this.renameBaseline?.project===this.project?.id && !!this.renameBaseline,
+      canUndoRename: !!this.renameUndo && this.renameUndo.project===this.project?.id,
       engineError: this.engine ? '' : this.engineError || '', recents: [...this.recents], offline: true, dirty: this.edited };
   }
-  invalidate() { this.sessionEpoch++; this.session?.close(); this.session = null; }
+  invalidate() { this.sessionEpoch++; this.session?.close(); this.session = null; this.renamePlan = null; }
   async mutate(name, act) {
     if (this.closed) throw Error('LeIndex Desktop is closing.');
     if (this.mutation) throw Error('Complete the current ' + this.mutation + ' before starting another project change.');
@@ -208,7 +219,7 @@ class WorkspaceService {
     return this.mutate('project change', async () => {
       const project = await selectWorkspace(dir);
       if (this.closed) throw Error('LeIndex Desktop is closing.');
-      this.invalidate(); this.edits.clear(); this.project = project; this.edited = false;
+      this.invalidate(); this.edits.clear(); this.renameUndo = null; this.renameBaseline = null; this.project = project; this.edited = false;
       this.recents = [project.root, ...this.recents.filter(p => p !== project.root)].slice(0, 8);
       await this.persist();
       return this.info();
@@ -229,7 +240,7 @@ class WorkspaceService {
     return this.mutate('engine change', async () => {
       const verified = await verifyBinary(binary, this.profile);
       if (this.closed) throw Error('LeIndex Desktop is closing.');
-      this.invalidate(); this.engine = verified; this.selectedEngine = binary;
+      this.invalidate(); this.renameBaseline = null; this.engine = verified; this.selectedEngine = binary;
       await this.persist();
       return this.info();
     });
@@ -268,11 +279,57 @@ class WorkspaceService {
     return data;
   }
 
+  async verifyRenameLive(project, baseline, word) {
+    if(!baseline||baseline.project!==project.id)
+      throw Error('A checked Desktop index is required for rename. Force a full reindex in Settings first.');
+    const now=await generation(project);
+    if(now.key!==baseline.generation)
+      throw Error('The index generation changed since review. Reindex and review again.');
+    const state=await captureSource(project,word);
+    if(state.fingerprint!==baseline.fingerprint)
+      throw Error('Unreviewed project source changed. No files were changed. Refresh the index and preview again.');
+    if((await generation(project)).key!==now.key)
+      throw Error('The index generation changed during source verification. Review again.');
+    return { ...state,generation:now };
+  }
+  async verifyIndexedRenameScope(project, state, count, sessionEpoch) {
+    if(!Number.isInteger(count)||count<1||count>state.files.size)
+      throw Error('The live source inventory does not cover the engine index. Use the CLI for this project.');
+    const seen=new Set();
+    let offset=0, more=true;
+    while(more) {
+      const data=await this.tool(project,'leindex_explore',{mode:'project_map',depth:10,offset,limit:180,
+        token_budget:20000,include_symbols:false},sessionEpoch);
+      const entries=toArray(data.files);
+      if(data.total_files_in_scope!==count||!entries.length||offset>=count)
+        throw Error('The full indexed file set could not be verified. Use the CLI for this project.');
+      for(const row of entries) {
+        const value=enginePath(project,row.relative_path||row.path);
+        if(!value||!state.files.has(value)||seen.has(value))
+          throw Error('The index includes files Desktop cannot safely inspect. Use the CLI for this project.');
+        seen.add(value);
+      }
+      offset+=entries.length;
+      more=data.has_more===true;
+    }
+    if(seen.size!==count)
+      throw Error('The full indexed file set could not be verified. Use the CLI for this project.');
+  }
+  async verifyRenameTreeAfterWrite(project, state, done) {
+    const expected=new Map(state.files);
+    for(const item of done)if(eligible(item.path))expected.set(item.path,item.revision);
+    const after=await captureSource(project);
+    if(after.fingerprint!==fingerprint(expected)||(await generation(project)).key!==state.generation.key)
+      throw Error('The project or index changed during the rename.');
+  }
+
   async runIndex(project, force = false) {
     return this.mutate('index operation', async () => {
       const engine = this.engine;
       const abort = new AbortController();
       this.running = abort;
+      const priorBaseline=this.renameBaseline;
+      this.renameBaseline=null;
       this.invalidate();
       const started = Date.now();
       const notify = message => this.onProgress({ id: project.id, elapsed: Date.now() - started, message });
@@ -290,6 +347,8 @@ class WorkspaceService {
         if (!await prepareProjectStorage(project, abort.signal))
           throw Error('The project index directory disappeared during validation.');
         await assertLexicalRefreshAllowed(project, this.indexAttempts.has(key));
+        let before;
+        try{before=await captureSource(project,undefined,abort.signal);}catch{if(abort.signal.aborted)throw Error('Operation canceled.');}
         await assertWorkspace(project);
         if (abort.signal.aborted) throw Error('Operation canceled.');
         if (this.project !== project || this.engine !== engine || this.closed)
@@ -300,7 +359,15 @@ class WorkspaceService {
         const result = await processCall(engine.binary, ['index', project.root, '--progress', ...(force === true ? ['--force'] : [])],
           { cwd: project.root, home: this.profile, timeout: 30 * 60 * 1000, signal: abort.signal });
         this.edited = false;
-        return { message: result.stdout.trim().slice(0, 1300), completed: true };
+        if(before&&!abort.signal.aborted)try {
+          const after=await captureSource(project,undefined,abort.signal);
+          const current=await generation(project);
+          const completed=/indexing complete/i.test(result.stdout);
+          const reused=priorBaseline?.project===project.id&&priorBaseline.fingerprint===after.fingerprint&&priorBaseline.generation===current.key;
+          if(after.fingerprint===before.fingerprint&&(completed||reused))
+            this.renameBaseline={project:project.id,generation:current.key,fingerprint:after.fingerprint};
+        }catch{}
+        return { message: result.stdout.trim().slice(0, 1300), completed: true,renameReady:!!this.renameBaseline };
       } finally {
         clearInterval(timer);
         this.running = null;
@@ -310,7 +377,7 @@ class WorkspaceService {
   }
   close() {
     this.closed = true;
-    this.running?.abort(); this.invalidate(); this.edits.clear();
+    this.running?.abort(); this.phaseAbort?.abort(); this.invalidate(); this.edits.clear();
   }
 
   async invoke(op, payload, confirm = async () => false) {
@@ -341,6 +408,7 @@ class WorkspaceService {
         if (!await confirm('Save reviewed changes?', record.value)) return { canceled: true };
         if (this.closed || this.project !== project) throw Error('Project state changed. Review the edit again.');
         const out = await this.edits.save(project, token);
+        this.renameUndo = null; this.renameBaseline = null;
         this.edited = true; this.invalidate();
         return { ...out, canUndo: true };
       });
@@ -350,12 +418,13 @@ class WorkspaceService {
         if (!await confirm('Undo the last desktop save?', value)) return { canceled: true };
         if (this.closed || this.project !== project) throw Error('Project state changed. Reopen the file.');
         const out = await this.edits.undoLast(project, value);
+        this.renameUndo = null; this.renameBaseline = null;
         this.edited = true; this.invalidate();
         return { ...out, canUndo: false };
       });
       case 'index': return this.runIndex(project, p.force === true);
       case 'cancelIndex': this.running?.abort(); return {};
-      case 'cancelQuery': this.invalidate(); return {};
+      case 'cancelQuery': this.phaseAbort?.abort(); this.invalidate(); return {};
       case 'status': {
         const s = await this.tool(project, 'leindex_manage', { action: 'state' }, sessionEpoch);
         return { status: str(s.status), count: s.indexed_file_count, generation: s.generation,
@@ -440,6 +509,140 @@ class WorkspaceService {
             name: str(x.name, 500), type: str(x.type, 60), callers: toArray(x.dependents).length, callees: toArray(x.dependencies).length
           })) };
       }
+      case 'renamePreview': {
+        if(this.edited) throw Error('Refresh the index after Desktop writes before previewing a rename.');
+        this.renamePlan=null;
+        const sequence=++this.renameSequence;
+        const {oldName,newName}=namePair(inputText(p.symbol,'Current symbol',80),inputText(p.newName,'New name',80));
+        await eligiblePath(project,p.path);
+        const baseline=this.renameBaseline;
+        const start=await this.verifyRenameLive(project,baseline,oldName);
+        const current=await this.tool(project,'leindex_manage',{action:'state'},sessionEpoch);
+        if(current.usable!==true||String(current.generation)!==baseline.generation.split(':')[0])
+          throw Error('LeIndex does not report the verified current generation. Refresh the index before renaming.');
+        await this.verifyIndexedRenameScope(project,start,current.indexed_file_count,sessionEpoch);
+        const found=await exploration('find',{target:'symbols',pattern:oldName,output:'definitions',
+          word:true,case:'sensitive',include_tests:true,limit:30});
+        const names=toArray(found.symbols).filter(row=>row.exact===true&&row.name===oldName);
+        if(found.has_more||found.total_symbols!==1||names.length!==1||names[0].stale||
+           await engineLocation(project,names[0].file)!==p.path)
+          throw Error('Rename needs exactly one current definition matching the selected file. Ambiguous definitions are not applied.');
+        const report=await this.tool(project,'leindex_edit',{action:'rename',old_name:oldName,
+          new_name:newName,preview_only:true,scope:project.root},sessionEpoch);
+        const files=await planRename(project,oldName,newName,p.path,report);
+        const live=await this.verifyRenameLive(project,baseline,oldName);
+        const reviewed=new Set(files.map(row=>row.path));
+        if(files.some(row=>!live.files.has(row.path)||live.files.get(row.path)!==row.revision)||
+           [...live.references].some(candidate=>!reviewed.has(candidate)))
+          throw Error('Live source has references outside the reviewed plan. No files were changed. Refresh or use your CLI.');
+        const v=report.validation;
+        const accepted=v?.has_errors===false &&
+          Array.isArray(v.syntax_errors) && Array.isArray(v.reference_issues) && Array.isArray(v.semantic_drift) &&
+          !v.syntax_errors.some(row=>row.severity==='Error') && report.pdg_status!=='not_loaded';
+        const token=accepted?randomUUID():null;
+        const diagnostics=[];
+        for(const [rows,label] of [[report.validation?.syntax_errors,'Syntax'],[report.validation?.reference_issues,'Reference'],
+          [report.validation?.semantic_drift,'Change']]) {
+          for(const row of toArray(rows).slice(0,14)){
+            const value=row.file?await engineLocation(project,row.file):null;
+            diagnostics.push({kind:label,message:str(row.message||row.description||row.impact,500),path:value,
+              location:str(row.location||row.line?.toString(),60)});
+          }
+        }
+        if(report.warning)diagnostics.push({kind:'Engine',message:str(report.warning,700),path:null});
+        if(this.project!==project||this.sessionEpoch!==sessionEpoch||this.mutation||sequence!==this.renameSequence)
+          throw Error('Project or index changed during review. Preview the rename again.');
+        if(token)this.renamePlan={token,project:project.id,epoch:sessionEpoch,files,baseline,oldName,until:Date.now()+5*60*1000};
+        return {oldName,newName,accepted,token,files:files.map(({path,diff})=>({path,diff})),
+          risk:str(report.validation?.impact_report?.risk_level,80),diagnostics};
+      }
+      case 'renameApply': return this.mutate('reviewed multi-file rename',async()=>{
+        const review=this.renamePlan;
+        if(!review||review.token!==p.token||review.epoch!==this.sessionEpoch||review.project!==project.id||
+           review.until<Date.now()||this.project!==project)
+          throw Error('Preview the current rename again before applying it.');
+        try { await this.verifyRenameLive(project,review.baseline,review.oldName); }
+        catch(e) { this.renamePlan=null;this.renameBaseline=null;throw e; }
+        if(!await confirm('Apply the reviewed rename?',review.files.map(row=>row.path).join('\n')))
+          return {canceled:true};
+        if(this.closed||this.project!==project||review.epoch!==this.sessionEpoch||review!==this.renamePlan)
+          throw Error('Project state changed. Review the rename again.');
+        this.invalidate();
+        this.renameBaseline=null;
+        try {
+          const live=await this.verifyRenameLive(project,review.baseline,review.oldName);
+          if(this.closed||this.project!==project)throw Error('Project closed during review.');
+          const rollback=await commitBatch(project,review.files,undefined,done=>this.verifyRenameTreeAfterWrite(project,live,done));
+          this.edits.clear();this.edited=true;this.renameUndo={project:project.id,files:rollback};
+          return {paths:rollback.map(x=>x.path),canUndo:true};
+        }catch(e){if(e.rollbackIncomplete)this.edited=true;throw e;}
+      });
+      case 'renameUndo': return this.mutate('reviewed rename undo',async()=>{
+        const last=this.renameUndo;
+        if(!last||last.project!==project.id||this.project!==project)throw Error('No rename is available to undo.');
+        if(!await confirm('Undo the last reviewed rename?',last.files.map(row=>row.path).join('\n')))
+          return {canceled:true};
+        if(this.closed||this.project!==project||last!==this.renameUndo)
+          throw Error('Project state changed. Reopen the project.');
+        this.invalidate();
+        try {
+          await commitBatch(project,last.files);
+          this.edits.clear();this.edited=true;this.renameUndo=null;this.renameBaseline=null;
+          return {paths:last.files.map(x=>x.path),canUndo:false};
+        }catch(e){if(e.rollbackIncomplete)this.edited=true;throw e;}
+      });
+      case 'readSymbol':
+      case 'nodeContext': {
+        const symbol = inputText(p.symbol,'Symbol',512);
+        const abs = await eligiblePath(project,p.path);
+        const data = await exploration('read_symbol',{
+          symbol,file_path:abs,include_dependencies:true,max_latency_ms:2200,token_budget:3300
+        });
+        const value = await engineLocation(project,data.file);
+        if (!value || value !== p.path) throw Error('LeIndex resolved a different file for this symbol.');
+        const relations = async rows => (await Promise.all(toArray(rows).slice(0,40)
+          .map(row=>boundedEntry(project,row)))).filter(Boolean);
+        const sym = {name:str(data.qualified_name||data.symbol,512),path:value,
+          first:integer(data.line_start,1,10000000),last:integer(data.line_end,1,10000000),
+          code:str(data.source,32000),language:str(data.language,80),type:str(data.type,80),
+          sourceTruncated:data.source_truncated===true,partial:data.retrieval?.partial===true,
+          callers:await relations(data.callers),callees:await relations(data.callees),dependencies:await relations(data.dependencies)};
+        if (op === 'readSymbol') return sym;
+        if (typeof data.node_id !== 'string' || data.symbol_index_miss)
+          throw Error('There is no indexed graph node for this live symbol. Refresh the index and try again.');
+        const extra = await exploration('context',{node_id:data.node_id,token_budget:3300,max_latency_ms:2200});
+        const linked = await relations(extra.results);
+        return { ...sym, related:distinct(linked), tokens:extra.tokens_used,
+          partial:sym.partial||extra.retrieval?.pdg_status==='partial',
+          freshness:str(extra._meta?.freshness?.warning,240) };
+      }
+      case 'deep': {
+        const query=inputText(p.query,'Question',1600);
+        const context=typeof p.context==='string'&&p.context.trim()?inputText(p.context,'Task context',1600):undefined;
+        const data=await analysis('deep',{query,task_context:context,token_budget:3300,max_latency_ms:3500});
+        const items=(await Promise.all(toArray(data.results).slice(0,24).map(async row=>{
+          const entry=await boundedEntry(project,row);
+          return entry&&{...entry,code:str(row.context,6000)};
+        }))).filter(Boolean);
+        return { items,tokens:data.tokens_used,partial:data.retrieval?.pdg_status==='partial',
+          freshness:str(data._meta?.freshness?.warning,240) };
+      }
+      case 'phase': return this.mutate('snapshot analysis',async()=>{
+        if(this.project!==project) throw Error('Project selection changed. Retry.');
+        const engine=this.engine;
+        await assertEngine(engine);
+        await assertWorkspace(project);
+        if(sessionEpoch!==this.sessionEpoch) throw Error('Phase analysis canceled.');
+        const abort=new AbortController();
+        this.phaseAbort=abort;
+        try {
+          const abs=await scope(p.scope);
+          const target=abs?{relative:p.scope,file:(await fs.stat(abs)).isFile()}:null;
+          const chosen=option(String(p.phase||'all'),['all','1','2','3','4','5']);
+          return await runPhaseSnapshot({workspace:project,target,requestedPhase:chosen,engine,
+            home:this.profile,signal:abort.signal});
+        }finally{this.phaseAbort=null;}
+      });
       case 'diagnostics': {
         const data = await analysis('diagnostics', {});
         return { status: str(data.index_health, 90), backend: str(data.embedding_model, 120),

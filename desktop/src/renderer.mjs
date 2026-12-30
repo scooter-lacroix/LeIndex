@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-import { takeDraftSnapshot, isCurrentDraft } from './review-state.mjs';
+import { takeDraftSnapshot, isCurrentDraft, isSourceLocked, canClearBatchDraft } from './review-state.mjs';
 
 const api = window.leindex;
 const $ = id => document.getElementById(id);
@@ -8,6 +8,8 @@ const s = {
   info: null, view: 'source', status: null, progress: null, folder: '', tree: null, file: null, draft: null,
   review: null, draftVersion: 0, currentLine: 1, summary: null, search: null, graph: null, map: null, impact: null, diag: null,
   q: '', mode: 'code', scope: '', lang: '', symbol: '', symbolScope: '', impactChange: 'modify', depth: 3,
+  renameName: '', renameReview: null, renameChanges: 0,
+  symbolDetail: null, deepResult: null, phaseResult: null, question: '', taskContext: '', phaseScope: '', phaseSelection: 'all',
   message: '', messageError: false, pending: new Set(),
 };
 const epoch = {};
@@ -72,7 +74,7 @@ async function run(key, action, consume, { render = true, quiet = false } = {}) 
 }
 function labelName(path) { return path.split(/[\\/]/).filter(Boolean).at(-1) || path; }
 async function selectProject(method, path) {
-  if (s.pending.has('project') || s.progress || s.pending.has('save') || !okToLeave()) return;
+  if (s.pending.has('project') || s.progress || s.pending.has('save') || s.pending.has('renameApply') || !okToLeave()) return;
   s.pending.add('project'); draw();
   try {
     const info = await api[method](path ? { path } : {});
@@ -81,7 +83,8 @@ async function selectProject(method, path) {
     s.pending.clear();
     Object.assign(s, { info, view: 'source', folder: '', tree: null, file: null, summary: null, draft: null,
       review: null, status: null, progress: null, search: null, graph: null, map: null, impact: null,
-      diag: null, q: '', scope: '', symbol: '', symbolScope: '' });
+      diag: null, q: '', scope: '', symbol: '', symbolScope: '', symbolDetail: null,
+      deepResult: null, phaseResult: null, question: '', taskContext: '', phaseScope: '', renameName: '', renameReview: null });
     message('');
     await Promise.all([list(''), status(true)]);
   } catch (e) { message(e.message, true); }
@@ -98,6 +101,7 @@ async function chooseEngine() {
     if (!info) return;
     s.info = info; s.status = null; s.diag = null; s.agentConfig = null;
     s.search = null; s.graph = null; s.impact = null; s.map = null; s.summary = null;
+    s.symbolDetail = null; s.deepResult = null; s.phaseResult = null; s.renameReview = null;
     message('Connected to LeIndex ' + info.engine.version + '.');
     void status(true);
   });
@@ -107,14 +111,15 @@ async function index(force = false) {
   if (s.pending.has('index')) return;
   message('');
   await run('index', () => request('index', { force }), value => {
-    s.info.dirty = false; s.status = null; s.summary = null; s.diag = null;
+    s.info.dirty = false; s.info.renameReady=value.renameReady; s.status = null; s.summary = null; s.diag = null;
     s.map = null; s.graph = null; s.impact = null; s.search = null;
+    s.symbolDetail = null; s.deepResult = null; s.phaseResult = null; s.renameReview = null;
     message(value.message.split('\n').find(line => /complete|up-to-date/i.test(line)) || 'Indexing finished.');
     void status();
   });
 }
 async function openFile(path, line = 1) {
-  if (!okToLeave()) return;
+  if (isSourceLocked(s) || !okToLeave()) return;
   s.view = 'source'; s.summary = null; s.file = null; s.draft = null; s.review = null;
   await run('file', () => request('read', { path }), file => {
     s.file = file; s.currentLine = line;
@@ -129,6 +134,7 @@ async function loadSummary() {
   });
 }
 async function preview() {
+  if (isSourceLocked(s)) return;
   const snapshot = takeDraftSnapshot(s);
   if (!snapshot.file || snapshot.draft === null) return;
   await run('preview', () => request('preview', {
@@ -145,8 +151,8 @@ async function save() {
   }
   await run('save', () => request('save', { token: s.review.token }), out => {
     if (out.canceled || s.file !== file) return;
-    s.file = { ...file, ...out }; s.draft = null; s.review = null; s.info.dirty = true; s.summary = null;
-    s.graph = null; s.impact = null; s.search = null;
+    s.file = { ...file, ...out }; s.draft = null; s.review = null; s.info.dirty = true; s.info.canUndoRename = false; s.info.renameReady = false; s.renameReview = null; s.summary = null;
+    s.graph = null; s.impact = null; s.search = null; s.symbolDetail = null; s.deepResult = null; s.phaseResult = null; s.renameReview = null;
     message('Saved ' + file.path + '. Refresh the index to reflect this change.');
   });
 }
@@ -155,8 +161,8 @@ async function undo() {
   if (!file || !okToLeave()) return;
   await run('save', () => request('undo', { path: file.path }), out => {
     if (out.canceled || s.file !== file) return;
-    s.file = { ...file, ...out }; s.draft = null; s.review = null; s.info.dirty = true; s.summary = null;
-    s.graph = null; s.impact = null; s.search = null;
+    s.file = { ...file, ...out }; s.draft = null; s.review = null; s.info.dirty = true; s.info.canUndoRename = false; s.info.renameReady = false; s.renameReview = null; s.summary = null;
+    s.graph = null; s.impact = null; s.search = null; s.symbolDetail = null; s.deepResult = null; s.phaseResult = null; s.renameReview = null;
     message('Reverted the last desktop save. Refresh the index to reflect the restored file.');
   });
 }
@@ -175,7 +181,7 @@ function openGraph(symbol, scope = '') {
 async function graph() {
   if (!s.symbol.trim()) return message('Enter a symbol to inspect.', true);
   const symbol = s.symbol.trim();
-  s.graph = null; s.impact = null;
+  s.graph = null; s.impact = null; s.symbolDetail = null; s.renameReview=null; s.renameName='';
   await run('graph', () => request('symbol', { symbol, scope: s.symbolScope.trim() }), data => { s.graph = data; });
 }
 async function impact() {
@@ -202,7 +208,7 @@ function drawBar() {
   $('index-status').title = s.status?.problem || (s.status?.changed ?
     s.status.changed + ' worktree changes reported; ' + (s.status.unindexed ?? 0) + ' not in the index.' : statusText);
   $('index-status').dataset.state = (s.info?.dirty || s.pending.has('index') || s.status?.unindexed) ? 'busy' : healthy ? 'ok' : 'idle';
-  $('start-index').disabled = !project || !engine || s.pending.has('index');
+  $('start-index').disabled = !project || !engine || s.pending.has('index') || s.pending.has('phase') || s.pending.has('renameApply');
   $('start-index').textContent = (s.info?.dirty || s.status?.count) ? 'Refresh index' : 'Build index';
   $('cancel-index').hidden = !s.pending.has('index');
   $('progress').hidden = !s.progress;
@@ -242,7 +248,7 @@ function fileBrowser() {
   if (s.pending.has('tree')) pane.append(el('p','Loading folder…','muted'));
   for (const row of s.tree?.files || []) {
     const item = btn((row.type === 'directory' ? '▸  ' : '·  ') + row.name,
-      () => row.type === 'directory' ? list(row.path) : openFile(row.path), 'tree-row', s.pending.has('save'));
+      () => row.type === 'directory' ? list(row.path) : openFile(row.path), 'tree-row', s.pending.has('save') || isSourceLocked(s));
     item.title = row.path;
     if (s.file?.path === row.path) item.setAttribute('aria-current','true');
     pane.append(item);
@@ -271,21 +277,22 @@ function sourcePane() {
   const pane = el('section',null,'source-pane');
   const tools = el('div', null,'source-tools');
   const actions = el('div',null,'button-row');
-  append(actions, s.draft === null && btn('Edit file', () => { s.draft = file.content; s.draftVersion++; draw({ draftFocus: true }); },'', file.lineEnding === 'mixed' || s.pending.has('index')),
-    s.draft !== null && btn('Review diff', preview, 'primary', !isDirty() || s.pending.has('preview') || s.pending.has('save')),
-    s.draft !== null && btn('Discard edit', () => { if (okToLeave()) { s.draft=null; s.review=null; draw(); } },'',s.pending.has('save')),
-    s.draft === null && file.canUndo && btn('Undo last save', undo,'', s.pending.has('save') || s.pending.has('index')),
-    btn('Symbols', loadSummary, '', !s.info.engine || s.pending.has('summary')));
+  append(actions, s.draft === null && btn('Edit file', () => { s.draft = file.content; s.draftVersion++; draw({ draftFocus: true }); },'', file.lineEnding === 'mixed' || s.pending.has('index') || isSourceLocked(s)),
+    s.draft !== null && btn('Review diff', preview, 'primary', !isDirty() || s.pending.has('preview') || s.pending.has('save') || isSourceLocked(s)),
+    s.draft !== null && btn('Discard edit', () => { if (okToLeave()) { s.draft=null; s.review=null; draw(); } },'',s.pending.has('save') || isSourceLocked(s)),
+    s.draft === null && file.canUndo && btn('Undo last save', undo,'', s.pending.has('save') || s.pending.has('index') || isSourceLocked(s)),
+    btn('Symbols', loadSummary, '', !s.info.engine || s.pending.has('summary') || isSourceLocked(s)));
   append(tools, append(el('div'), el('h2',labelName(file.path)), el('div',file.path,'muted mono')), actions);
   pane.append(tools);
   if (file.lineEnding === 'mixed') pane.append(el('p','Mixed or legacy line endings: reading only.','notice'));
   if (s.draft === null) pane.append(renderCode(file));
   else {
     const editor = el('textarea',null,'code-body editor');
-    editor.id = 'draft'; editor.value = s.draft; editor.spellcheck = false; editor.wrap = 'off'; editor.readOnly = s.pending.has('save');
+    editor.id = 'draft'; editor.value = s.draft; editor.spellcheck = false; editor.wrap = 'off'; editor.readOnly = s.pending.has('save') || isSourceLocked(s);
     editor.setAttribute('aria-label','Edit ' + file.path);
     const previewButton = Array.from(actions.children).find(node => node.textContent === 'Review diff');
     editor.addEventListener('input', () => {
+      if(isSourceLocked(s)){editor.value=s.draft;return;}
       s.draft = editor.value;
       s.draftVersion++;
       if (s.review) { s.review = null; $('review-pane')?.remove(); }
@@ -296,7 +303,7 @@ function sourcePane() {
   if (s.review) {
     const review = card('Review on-disk changes', el('p','Only the changes below will be written.','muted'),
       el('pre',s.review.diff,'diff'),
-      btn('Save reviewed changes',save,'primary',s.pending.has('save') || s.pending.has('index')));
+      btn('Save reviewed changes',save,'primary',s.pending.has('save') || s.pending.has('index') || isSourceLocked(s)));
     review.id = 'review-pane'; pane.append(review);
   }
   if (s.summary) {
@@ -408,6 +415,90 @@ function relationGroup(title, group) {
     () => openFile(r.path,r.line),'symbol-row')),
     !group.length && el('p','None reported by LeIndex.','muted'));
 }
+async function symbolDetail(expand) {
+  const selected=s.graph?.definition;
+  if(!selected) return;
+  await run('symbolDetail',()=>request(expand?'nodeContext':'readSymbol',{path:selected.path,symbol:selected.name}),
+    data=>{if(s.graph?.definition===selected)s.symbolDetail={...data,expanded:expand};});
+}
+function detailView(data) {
+  const source=el('pre',data.code||'No declaration source returned.','config-code');
+  const lists=(label,rows)=>rows?.length?append(el('section',null,'detail-links'),el('h3',label),
+    ...rows.map(hit=>btn((hit.name||labelName(hit.path))+' · '+hit.path,()=>openFile(hit.path,hit.line),'symbol-row'))):null;
+  return card(data.expanded?'Expanded symbol context':'Symbol declaration',
+    el('p',data.path+':'+data.first+'–'+data.last+' · '+(data.language||data.type),'muted mono'),
+    data.freshness&&el('p',data.freshness,'notice'),
+    (data.sourceTruncated||data.partial)&&el('p','The engine returned bounded or partial evidence.','notice'),
+    source,btn('Open full file',()=>openFile(data.path,data.first),'subtle'),
+    lists('Callers',data.callers),lists('Callees',data.callees),lists('Data dependencies',data.dependencies),
+    lists('Context-ranked locations',data.related));
+}
+async function renamePreview() {
+  const selected=s.graph?.definition, name=s.renameName.trim(), version=s.renameChanges;
+  if(!selected||!name) return message('Enter a new name for the selected symbol.',true);
+  s.renameReview=null;
+  await run('renamePreview',()=>request('renamePreview',{path:selected.path,symbol:selected.name,newName:name}),data=>{
+    if(s.graph?.definition===selected&&s.renameChanges===version&&s.renameName.trim()===name)
+      s.renameReview={...data,selected,version};
+  });
+}
+async function applyRename(undo=false) {
+  const review=s.renameReview;
+  if(!undo&&(!review?.accepted||review.version!==s.renameChanges||review.selected!==s.graph?.definition))
+    return message('Preview the current rename before applying it.',true);
+  if(isSourceLocked(s)||!okToLeave()) return;
+  const draftVersion=s.draftVersion;
+  await run('renameApply',async()=>{
+    try{return await request(undo?'renameUndo':'renameApply',undo?{}:{token:review.token});}
+    catch(e){
+      const current=await api.info().catch(()=>null);
+      if(current?.project?.id===s.info?.project?.id) {
+        s.info=current;s.renameReview=null;
+        if(current.dirty){s.graph=null;s.impact=null;s.search=null;s.symbolDetail=null;}
+      }
+      throw e;
+    }
+  },out=>{
+    if(out.canceled)return;
+    s.info.dirty=true;s.info.renameReady=false;s.info.canUndoRename=out.canUndo;
+    const clear=canClearBatchDraft(s,draftVersion);
+    if(clear)Object.assign(s,{file:null,draft:null,review:null,summary:null});
+    Object.assign(s,{graph:null,impact:null,search:null,
+      symbolDetail:null,deepResult:null,phaseResult:null,renameReview:null,renameName:''});
+    message((undo?'Restored ':'Saved the rename in ')+out.paths.length+' files. Refresh the index to see the result.'+
+      (clear?'':' The newer editor draft was kept.'));
+  });
+}
+function renameCard(definition) {
+  const blocked=s.info.dirty||!s.info.renameReady||s.pending.has('renamePreview')||s.pending.has('renameApply')||s.pending.has('index');
+  const controls=form([field('New identifier',input(s.renameName,'e.g. calculate_inventory',v=>{
+    s.renameName=v; s.renameChanges++;
+    if(s.renameReview){s.renameReview=null;$('rename-result')?.remove();}
+  }))],renamePreview,s.pending.has('renamePreview')?'Validating…':'Preview rename',blocked);
+  controls.querySelector('input').maxLength=80;
+  controls.querySelector('input').readOnly=s.pending.has('renameApply');
+  const review=s.renameReview;
+  const panel=card('Rename references',el('p',
+    'LeIndex proposes whole-word replacements in files selected by its dependency graph. Review all diffs; this is not an AST-aware rename.',
+    'muted'),el('p','Selected: '+definition.name+' · '+definition.path,'muted mono'),
+    s.info.dirty&&el('p','Refresh the index before proposing another rename.','notice'),
+    !s.info.dirty&&!s.info.renameReady&&el('p','A checked Desktop index is required for rename. Use Force full reindex in Settings. Large or unsupported source trees may need the CLI.','notice'),controls);
+  if(review){
+    const results=append(el('div',null,'rename-result'),el('h3',review.oldName+' → '+review.newName),
+      el('p',review.files.length+' files · reported risk: '+(review.risk||'not reported'),'muted'),
+      !review.accepted&&el('p','LeIndex did not approve this rename. These diffs are preview only; no files can be changed.','notice'));
+    results.id='rename-result';
+    for(const note of review.diagnostics)results.append(el('p',
+      note.kind+': '+note.message+(note.path?' · '+note.path+(note.location?':'+note.location:''):''),'muted'));
+    for(const change of review.files) {
+      const details=append(el('details'),el('summary',change.path),el('pre',change.diff,'diff'));
+      details.open=true;results.append(details);
+    }
+    if(review.accepted)results.append(btn('Apply reviewed rename',()=>applyRename(),'primary',blocked));
+    panel.append(results);
+  }
+  return panel;
+}
 function graphView() {
   const page = append(el('div',null,'content-stack'), heading('03  /  DEPENDENCIES','Trace a symbol',
     'Inspect callers and callees, open supporting source, and check the likely reach of a change.'), engineTip(),
@@ -420,6 +511,11 @@ function graphView() {
       renderGraph(g), (g.truncated || g.callers.length > 6 || g.callees.length > 6) &&
       el('p','The diagram is capped at six relationships per side. More verified rows are listed below.','muted')));
     page.append(append(el('div',null,'split'),relationGroup('Callers',g.callers),relationGroup('Callees',g.callees)));
+    page.append(append(el('div',null,'button-row'),
+      btn('Read declaration',()=>symbolDetail(false),'',s.pending.has('symbolDetail')),
+      btn('Expand context',()=>symbolDetail(true),'primary',s.pending.has('symbolDetail'))));
+    if(s.symbolDetail)page.append(detailView(s.symbolDetail));
+    page.append(renameCard(g.definition));
     page.append(card('Change impact',
       form([field('Change', select([['modify','Modify'],['rename','Rename'],['delete','Delete']],s.impactChange,v => { s.impactChange = v; })),
         field('Traversal depth', select([1,2,3,4,5].map(v => [String(v),String(v)]),s.depth,v => { s.depth = v; }))],
@@ -431,6 +527,9 @@ function graphView() {
     const list = page.querySelector('.impact-list');
     if (list) for (const sym of s.impact.affected) list.append(append(el('li'),btn(sym,() => openGraph(sym),'subtle')));
   }
+  if(s.info.canUndoRename)page.append(card('Last rename',
+    el('p','Undo restores every affected file only if none changed after the rename.','muted'),
+    btn('Undo last rename',()=>applyRename(true),'',s.pending.has('renameApply')||s.pending.has('index'))));
   const map = card('Indexed project map',
     el('p','Browse LeIndex’s file inventory and incoming/outgoing dependency counts.','muted'),
     btn(s.pending.has('map') ? 'Loading…' : 'Load project map',() => projectMap(),'',!s.info.engine || s.pending.has('map') || s.pending.has('index')));
@@ -445,6 +544,67 @@ function graphView() {
       s.map.more && btn('Next page',() => projectMap(s.map.next))));
   }
   page.append(map); return page;
+}
+async function runDeep() {
+  const question=s.question.trim();
+  if(!question) return message('Enter a question about the codebase.',true);
+  s.deepResult=null; message('');
+  await run('deep',()=>request('deep',{query:question,context:s.taskContext.trim()}),data=>{s.deepResult=data;});
+}
+async function runPhase() {
+  s.phaseResult=null;message('');
+  await run('phase',()=>request('phase',{scope:s.phaseScope.trim(),phase:s.phaseSelection}),data=>{s.phaseResult=data;});
+}
+async function cancelAnalysis(key) {
+  try {
+    epoch[key]++;
+    await request('cancelQuery');
+    message('Analysis canceled.');
+  }catch(e){message(e.message,true);}
+  finally{s.pending.delete(key);draw();}
+}
+function analysisView() {
+  const busy=s.pending.has('deep')||s.pending.has('phase')||s.pending.has('index');
+  const disabled=busy||!s.info.engine;
+  const deep=card('Deep analysis',
+    el('p','LeIndex ranks matching code and walks its dependency graph. Results are code evidence, not a generated answer.','muted'),
+    form([field('Question',input(s.question,'e.g. How is warehouse inventory computed?',v=>{s.question=v;})),
+      field('Task background (optional)',input(s.taskContext,'Additional context for retrieval',v=>{s.taskContext=v;}))],
+      runDeep,s.pending.has('deep')?'Retrieving…':'Find evidence',disabled),
+    s.pending.has('deep')&&btn('Cancel deep analysis',()=>cancelAnalysis('deep'),'subtle'));
+  for(const item of s.deepResult?.items||[]){
+    deep.append(append(el('div',null,'evidence-row'),
+      btn(item.name||labelName(item.path),()=>openFile(item.path,item.line),'hit-name'),
+      el('p',item.path+':'+item.line,'muted mono'),item.code&&el('pre',item.code,'config-code'),
+      item.name&&btn('Trace dependency graph',()=>openGraph(item.name,item.path),'subtle')));
+  }
+  if(s.deepResult){
+    if(!s.deepResult.items.length)deep.append(el('p','The engine returned no browseable evidence.','muted'));
+    if(s.deepResult.partial)deep.append(el('p','The engine returned partial context.','notice'));
+    if(s.deepResult.freshness)deep.append(el('p',s.deepResult.freshness,'notice'));
+  }
+  const phases=card('Five-phase report',
+    el('p','Analyze a bounded temporary snapshot of current source. The original checkout and index are not changed. Results can differ from a full CLI analysis.','muted'),
+    form([field('Scope (optional)',input(s.phaseScope,'e.g. src or src/report.py',v=>{s.phaseScope=v;})),
+      field('Phase',select([['all','All five phases'],['1','1 · Parsing'],['2','2 · Imports'],['3','3 · Impact'],
+        ['4','4 · Hotspots'],['5','5 · Recommendations']],s.phaseSelection,v=>{s.phaseSelection=v;}))],
+      runPhase,s.pending.has('phase')?'Analyzing snapshot…':'Analyze snapshot',disabled),
+    s.pending.has('phase')&&btn('Cancel phase analysis',()=>cancelAnalysis('phase'),'subtle'));
+  const report=s.phaseResult;
+  if(report){
+    phases.append(el('p','Snapshot: '+report.copied+' files copied · '+report.skipped+' skipped · phases '+report.steps.join(', '),'muted'));
+    if(report.limited||!report.complete)phases.append(el('p','The snapshot or engine analysis reached a configured bound.','notice'));
+    if(report.parse)phases.append(el('p','Parsed inventory: '+report.parse.files+' files · '+report.parse.signatures+' signatures · '+report.parse.failures+' failures'));
+    if(report.imports)phases.append(el('p','Imports: '+report.imports.internal+' internal · '+report.imports.external+' external · '+report.imports.unresolved+' unresolved'));
+    if(report.entries.length)phases.append(append(el('div',null,'detail-links'),el('h3','Entry points'),
+      ...report.entries.map(item=>btn(item.name+' · '+item.path,()=>openFile(item.path),'symbol-row'))));
+    if(report.hotspots.length)phases.append(append(el('div',null,'detail-links'),el('h3','Complexity hotspots'),
+      ...report.hotspots.map(item=>btn(item.name+' · '+item.path+' · complexity '+item.complexity,()=>openFile(item.path),'symbol-row'))));
+    if(report.recommendations.length)phases.append(append(el('div',null,'detail-links'),el('h3','Recommended checks'),
+      ...report.recommendations.map(r=>append(el('div',null,'evidence-row'),el('p',r.message),el('p',r.rationale,'muted')))));
+  }
+  return append(el('div',null,'content-stack'),heading('04  /  ANALYSIS','Understand a codebase',
+    'Follow source evidence for a question, or inspect how a snapshot is structured.'),engineTip(),deep,phases);
 }
 function agentView() {
   const enabled = Boolean(s.info.project && s.info.engine);
@@ -482,7 +642,7 @@ function draw(options = {}) {
   const draftCaret = draftActive ? [active.selectionStart,active.selectionEnd,active.scrollTop] : null;
   drawBar();
   const next = s.view === 'settings' ? settingsView() : s.view === 'agent' ? agentView() :
-    !s.info.project ? empty() : s.view === 'search' ? searchView() : s.view === 'graph' ? graphView() : sourceView();
+    !s.info.project ? empty() : s.view === 'search' ? searchView() : s.view === 'graph' ? graphView() : s.view === 'analysis' ? analysisView() : sourceView();
   root.replaceChildren(next);
   if (draftCaret || options.draftFocus) {
     const draft = $('draft');
@@ -505,7 +665,7 @@ document.addEventListener('keydown',e=>{
     e.preventDefault(); s.view='search'; draw(); root.querySelector('input')?.focus();
   }
   if((e.ctrlKey || e.metaKey)&&e.key.toLowerCase()==='s'&&s.draft!==null) {
-    e.preventDefault(); if(isDirty()&&!s.pending.has('preview')&&!s.pending.has('save')) void preview();
+    e.preventDefault(); if(isDirty()&&!isSourceLocked(s)&&!s.pending.has('preview')&&!s.pending.has('save')) void preview();
   }
 });
 window.addEventListener('beforeunload',e => { if (isDirty()) { e.returnValue=false; e.preventDefault(); } });

@@ -12,3 +12,8 @@ export function isCurrentDraft(state, snapshot) {
     state.file === snapshot.file && state.file?.revision === snapshot.revision &&
     state.draft === snapshot.draft && state.draftVersion === snapshot.version;
 }
+
+export const isSourceLocked = state => state.pending.has('renameApply');
+export function canClearBatchDraft(state, version) {
+  return state.draftVersion === version;
+}

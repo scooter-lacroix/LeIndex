@@ -122,3 +122,11 @@ progress{accent-color:var(--accent);width:106px}
 .diagnostics dt{color:var(--sub)}.diagnostics dd{margin:0;color:var(--accent)}
 @media(max-width:930px){.shell{grid-template-columns:168px minmax(0,1fr)}.sidebar{padding:16px 10px}.workbar,.view{padding-left:17px;padding-right:17px}.source-grid{grid-template-columns:minmax(132px,25%) minmax(0,1fr)}.workbar{align-items:flex-start}.work-actions{max-width:47%}}
 @media(max-width:760px){.shell{grid-template-columns:140px minmax(0,1fr)}.brand strong{font-size:19px}.source-grid{grid-template-columns:132px minmax(0,1fr)}.split{grid-template-columns:1fr}.hero{padding:28px}}
+.detail-links{width:100%;display:grid;gap:4px;margin-top:4px}
+.detail-links h3{color:var(--sub);font-size:13px;font-weight:650}
+.evidence-row{width:100%;display:grid;justify-items:start;gap:6px;padding-top:8px;border-top:1px solid var(--line)}
+.evidence-row pre{width:100%;max-height:260px}
+.rename-result{display:grid;gap:8px;width:100%}
+.rename-result summary{cursor:pointer;font:12px var(--mono);color:var(--accent);margin-bottom:6px}
+.rename-result .diff{max-height:360px}
+.rename-result button{justify-self:start}

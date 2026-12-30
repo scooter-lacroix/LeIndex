@@ -85,22 +85,29 @@ async function useDirectory(workspace, parts, action) {
   } finally { await handle?.close(); }
 }
 
-async function scanDirectory(workspace, value = '') {
+async function scanDirectory(workspace, value = '', {inventory = false} = {}) {
   const parts = relative(value, { rootAllowed: true });
   return useDirectory(workspace, parts, async (dir, recheck) => {
-    const files = [];
-    let scanned = 0;
+    const files = [], excluded = [];
+    let scanned = 0, blocked = 0;
     const iter = await fs.opendir(dir);
     for await (const entry of iter) {
       if (++scanned > LIST_LIMIT) break;
       const rel = [...parts, entry.name].join('/');
-      try { relative(rel); } catch { continue; }
-      if (!entry.isDirectory() && !entry.isFile()) continue;
+      try { relative(rel); } catch {
+        // Dot names and the browser's generated-directory set are also pruned
+        // by the pinned engine scanner. Other ineligible names may contain
+        // real indexed code; rename cannot inspect them, so fail closed.
+        if(inventory && !entry.name.startsWith('.') && !HIDDEN.has(entry.name.toLowerCase()))
+          excluded.push({path:rel,directory:entry.isDirectory()});
+        continue;
+      }
+      if (!entry.isDirectory() && !entry.isFile()) { blocked++; continue; }
       files.push({ path: rel, name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' });
     }
     await recheck();
     files.sort((a,b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'directory' ? -1 : 1));
-    return { files, truncated: scanned > LIST_LIMIT, limit: LIST_LIMIT };
+    return { files, truncated: scanned > LIST_LIMIT, limit: LIST_LIMIT, ...(inventory?{scanned,blocked,excluded}:{}) };
   });
 }
 
@@ -226,4 +233,4 @@ class Edits {
 
   clear() { this.previews.clear(); this.undo = null; }
 }
-module.exports = { selectWorkspace, assertWorkspace, scanDirectory, readFile, relative, enginePath, Edits };
+module.exports = { selectWorkspace, assertWorkspace, scanDirectory, readFile, replaceFile, relative, enginePath, Edits };
