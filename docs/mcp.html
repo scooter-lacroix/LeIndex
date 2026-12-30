@@ -1,50 +1,20 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect LeIndex over MCP · LeIndex</title><meta name="description" content="Expose the same code-navigation tools to your coding agent through a local stdio connection."><meta name="theme-color" content="#f0f3ee"><meta property="og:type" content="website"><meta property="og:title" content="Connect LeIndex over MCP · LeIndex"><meta property="og:description" content="Expose the same code-navigation tools to your coding agent through a local stdio connection."><link rel="icon" href="../assets/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="../assets/styles.css"><script defer src="../assets/copy.js"></script></head><body class="manual"><a class="skip" href="#main">Skip to content</a><header class="mast"><div class="wrap bar"><a class="brand" href="../index.html" aria-label="LeIndex home"><svg class="glyph" viewBox="0 0 40 40" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.8" d="M7 9l13 12L33 9M20 21v12"/><g fill="currentColor"><circle cx="7" cy="9" r="3.4"/><circle cx="33" cy="9" r="3.4"/><circle cx="20" cy="21" r="3.4"/><circle cx="20" cy="33" r="3.4"/></g></svg>LeIndex</a><nav aria-label="Primary"><a href="../docs/quickstart.html">Quickstart</a><a href="../docs/mcp.html" aria-current="page">MCP guide</a><a href="https://github.com/scooter-lacroix/LeIndex">GitHub</a></nav></div></header><main id="main">
-<div class="docshead"><div class="wrap"><p class="breadcrumb"><a href="../index.html">LeIndex</a><span>/</span>v2.2.0 manual</p><h1>Connect LeIndex over MCP</h1><p class="lead">Expose the same code-navigation tools to your coding agent through a local stdio connection.</p></div></div>
-<div class="paper"><div class="doclayout wrap">
-<aside><nav class="docnav" aria-label="On this page"><p>On this page</p><ul><li><a href="#connection">Connect the client</a></li><li><a href="#first-call">Run a first call</a></li><li><a href="#tools">Tool routing</a></li><li><a href="#lifecycle">Daemon and provider notes</a></li></ul></nav></aside>
-<article class="prose">
-<section id="connection"><h2>Connect a client</h2>
-<p>Install the <a href="quickstart.html#install">pinned release</a> and index a project once. In a client that uses a JSON <code>mcpServers</code> map, add a local stdio server like this:</p>
-<div class="codebox"><div class="codebar"><span>MCP settings JSON</span><button class="copy" type="button" aria-label="Copy mcp settings json code">Copy</button><span class="sr-only" role="status"></span></div><pre tabindex="0" aria-label="MCP settings JSON code"><code class="language-json">{
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#e3ec99"><title>Give your agent the index. · LeIndex</title><meta name="description" content="Connect a coding agent over local stdio and ask for source with its callers."><link rel="stylesheet" href="../site.css"><link rel="icon" href="../art/signet.svg" type="image/svg+xml"></head><body><a class="skip" href="#main">Skip to content</a><header class="mast"><div class="wrap topbar"><a class="brand" href="../index.html" aria-label="LeIndex home"><svg width="32" height="31" viewBox="0 0 40 38" aria-hidden="true"><path d="m1 27 11-16v12L1 37zm12-7L24 4v12L13 30zm12-4L36 0v12L25 26z" fill="currentColor"/></svg><span>LeIndex</span></a><nav aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="https://github.com/scooter-lacroix/LeIndex">GitHub<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 12l8-8M4.5 4H12v7.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a></nav></div></header><main id="main"><div class="dochead"><div class="wrap dochead-inner"><h1>Give your agent the index.</h1><p>Connect a coding agent over local stdio and ask for source with its callers.</p></div></div><div class="wrap manual"><article><section id="connection"><h2>Connect your workspace</h2><p><a href="quickstart.html">Install LeIndex and index a project</a> first. In an MCP client that accepts a <code>mcpServers</code> map, use the local stdio configuration below. Replace both absolute paths; Windows users can use forward slashes in JSON paths.</p><pre tabindex="0"><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;leindex&quot;: {
       &quot;command&quot;: &quot;/absolute/path/to/leindex&quot;,
-      &quot;args&quot;: [&quot;mcp&quot;, &quot;--stdio&quot;, &quot;--project&quot;, &quot;/absolute/path/to/repo&quot;]
+      &quot;args&quot;: [
+        &quot;mcp&quot;,
+        &quot;--stdio&quot;,
+        &quot;--project&quot;,
+        &quot;/absolute/path/to/seat-booking&quot;
+      ]
     }
   }
-}</code></pre></div>
-<p>Replace both paths. The client starts the command and handles the MCP handshake. Client configuration names differ; use its MCP settings if it expects a different wrapper. If you used the temporary lexical-only quickstart state, start the client with that same <code>LEINDEX_HOME</code>, or index again under the client’s normal state.</p>
-<div class="callout"><p><strong>Version scope:</strong> This example covers the v2.2.0 local stdio entry point. It does not expose a network service. Only connect a workspace that the agent is allowed to inspect.</p></div>
-</section>
-<section id="first-call"><h2>Run a first call</h2>
-<p>After initialization, the client lists five tool routers. This read-only <code>tools/call</code> payload finds references to the symbol in the <a href="quickstart.html#sample">sample fixture</a>:</p>
-<div class="codebox"><div class="codebar"><span>Tool call parameters JSON</span><button class="copy" type="button" aria-label="Copy tool call parameters json code">Copy</button><span class="sr-only" role="status"></span></div><pre tabindex="0" aria-label="Tool call parameters JSON code"><code class="language-json">{
-  &quot;name&quot;: &quot;leindex_explore&quot;,
-  &quot;arguments&quot;: {
-    &quot;mode&quot;: &quot;find&quot;,
-    &quot;pattern&quot;: &quot;retry_delay&quot;,
-    &quot;tier&quot;: &quot;l1&quot;
-  }
-}</code></pre></div>
-<p>The response includes the definition in <code>retry.py</code> and appearances in <code>scheduler.py</code>. With the same project rooted in the CLI, the <a href="quickstart.html#query">quickstart command</a> runs the equivalent call. This guide’s stdio smoke verified <code>initialize</code>, <code>tools/list</code>, and the read-only call against the checked Linux release.</p>
-</section>
-<section id="tools"><h2>Choose a router</h2>
-<ul class="route-matrix">
-<li><strong><code>leindex_explore</code> · <code>mode</code></strong> Find text, look up symbols, retrieve context, and map the repository.</li>
-<li><strong><code>leindex_analyze</code> · <code>mode</code></strong> Examine a symbol’s impact, expand semantic results through the graph, or review diagnostics.</li>
-<li><strong><code>leindex_manage</code> · <code>action</code></strong> Index or refresh a project and inspect generation state.</li>
-<li><strong><code>leindex_edit</code> · <code>action</code></strong> Plan and apply edits. Review the preview before applying, and only grant write access when needed.</li>
-<li><strong><code>leindex_git</code> · <code>action</code></strong> Inspect Git state and plan supported changes. Some actions can write or push in v2.2.0; use read-only actions for a first session.</li>
-</ul>
-<p>Read the server’s <code>leindex://tools/guide</code> resource or inspect the branch schemas in the terminal:</p>
-<div class="codebox"><div class="codebar"><span>Shell</span><button class="copy" type="button" aria-label="Copy shell code">Copy</button><span class="sr-only" role="status"></span></div><pre tabindex="0" aria-label="Shell code"><code>leindex tools list --verbose
-leindex tools inspect leindex_analyze</code></pre></div>
-<p>Start with the overview tier, <code>l1</code>. Use the compact <code>l0</code> or detailed <code>l2</code> on operations that support them.</p>
-</section>
-<section id="lifecycle"><h2>Daemon and provider notes</h2>
-<p>On supported setups, the stdio shim connects to a per-user <code>leindexd</code> process. This can keep one loaded index per project across clients. If the daemon cannot start, the CLI can run an inline server instead. Check with <code>leindex daemon status</code> and see the <a href="https://github.com/scooter-lacroix/LeIndex/blob/40a218f74b762d0c496b255fce831e92807350b0/docs/DAEMON.md">daemon lifecycle guide</a> for status and restart behavior.</p>
-<p>Lexical search and graph operations do not need a remote inference account. Hybrid search uses your configured embedding route; local and remote options have different setup and data-handling implications.</p>
-<ul class="source-list"><li><a href="https://github.com/scooter-lacroix/LeIndex/blob/40a218f74b762d0c496b255fce831e92807350b0/docs/MCP.md">Upstream MCP reference</a></li><li><a href="https://github.com/scooter-lacroix/LeIndex/blob/40a218f74b762d0c496b255fce831e92807350b0/docs/NEURAL_SETUP.md">Embedding setup</a></li><li><a href="https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.0">v2.2.0 release notes and mutation details</a></li></ul>
-</section></article>
-</div></div></main><footer><div class="wrap folio"><div><a class="brand" href="../index.html"><svg class="glyph" viewBox="0 0 40 40" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.8" d="M7 9l13 12L33 9M20 21v12"/><g fill="currentColor"><circle cx="7" cy="9" r="3.4"/><circle cx="33" cy="9" r="3.4"/><circle cx="20" cy="21" r="3.4"/><circle cx="20" cy="33" r="3.4"/></g></svg>LeIndex</a><p>Code intelligence for people and their agents.</p></div><nav aria-label="Project links"><a href="https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.0">v2.2.0 release</a><a href="https://github.com/scooter-lacroix/LeIndex/issues">Issues</a><a href="https://github.com/scooter-lacroix/LeIndex/blob/40a218f74b762d0c496b255fce831e92807350b0/LICENSE">Release license</a><a href="https://github.com/scooter-lacroix/LeIndex">Source code</a></nav></div></footer></body></html>
+}</code></pre><p>Your client starts LeIndex as a subprocess. Only connect a repository you intend the agent to read. For different settings formats, see the <a href="https://github.com/scooter-lacroix/LeIndex/blob/v2.2.1/docs/MCP.md">client guide</a>.</p></section><section id="first-call"><h2>Ask one specific question</h2><p>In the seat-booking example, ask your agent: “Read <code>release_seat</code> in <code>inventory.py</code> and show its direct callers.” LeIndex can return the two source lines plus the names of both calling functions.</p><p>For a direct tool call, use <code>leindex_explore</code> with these arguments:</p><pre tabindex="0"><code class="language-json">{
+  &quot;mode&quot;: &quot;read_symbol&quot;,
+  &quot;file_path&quot;: &quot;inventory.py&quot;,
+  &quot;symbol&quot;: &quot;release_seat&quot;,
+  &quot;include_dependencies&quot;: true,
+  &quot;token_budget&quot;: 350,
+  &quot;tier&quot;: &quot;l2&quot;
+}</code></pre></section><section id="scope"><h2>Share evidence, not the whole tree</h2><p>A response budget limits the requested detail; it is not a promised percentage saving. Check the source paths and check whether a result is partial. Local indexing does not change how your chosen agent handles the context it receives.</p><p>Read the <a href="https://github.com/scooter-lacroix/LeIndex/blob/v2.2.1/README.md">release documentation</a> for structural search, code edits, and daemon settings.</p></section><a class="backlink" href="../index.html">Back to LeIndex</a></article></div></main><footer><div class="wrap footerrow"><a class="footer-brand" href="../index.html" aria-label="LeIndex home">LeIndex</a><div><a href="mcp.html">MCP guide</a><a href="https://github.com/scooter-lacroix/LeIndex">Project on GitHub</a></div></div></footer></body></html>
