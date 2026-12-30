@@ -1,17 +1,5 @@
-A ticket is cancelled.
-
-Wait five minutes for cancellations. Expired holds go straight back on sale.
-
-Search for “cancel” and you’ll find the booking. You won’t find the timer that releases seats, too.
-
-LeIndex.
-
-It traces the calls.
-
-Both paths meet here.
-
-Delay this function, and you delay both. Your agent can see why the change belongs in cancellations.
-
-Just the source and its callers. Not the whole repository.
-
-LeIndex. Change the right line.
+A cancelled seat goes back on sale in five minutes. An expired hold goes back now.
+One seat. Two rules. And underneath, both call the same function.
+A text search finds the cancellation. LeIndex shows you the call that search missed.
+Change the shared function, and both clocks wait. Change the cancellation itself, and only one does.
+Give your coding agent the source and the calls that matter. LeIndex.
