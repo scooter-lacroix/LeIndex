@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+name: LeIndex Desktop advanced native preview validation
+
+on:
+  push:
+    branches: [desktop-advanced-gui-validation]
+    paths: ['.github/workflows/desktop-advanced-gui-validation.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-advanced-gui-validation
+  cancel-in-progress: true
+
+jobs:
+  linux-native-advanced-preview:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      npm_config_audit: 'false'
+      npm_config_fund: 'false'
+    steps:
+      - name: Check out isolated validation branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact reviewed advanced preview source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 18db5c6860aed8f3b96702ac2d7164c8ae16001b
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/desktop-advanced-gui-validation.yml
+          git rev-parse HEAD
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install graphical test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1
+          node --version
+          npm --version
+      - name: Fetch and verify the exact published engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          engine_dir="$RUNNER_TEMP/leindex-engine"
+          mkdir -p "$engine_dir"
+          curl --fail --location --silent --show-error --retry 2 \
+            'https://github.com/scooter-lacroix/LeIndex/releases/download/v2.2.1/leindex-2.2.1-linux-x86_64.tar.gz' \
+            --output "$engine_dir/engine.tar.gz"
+          echo "7cde151f70acfd261cca7e53c7d801f61fe1f66e36939a29e1c7063089c30395  $engine_dir/engine.tar.gz" | sha256sum --check
+          tar -xzf "$engine_dir/engine.tar.gz" -C "$engine_dir"
+          binary="$engine_dir/leindex-2.2.1-linux-x86_64/bin/leindex"
+          echo "b10115f4ba95b82f2535b4b953cc9425445d5b5306720788355f6a06f6c1dfe6  $binary" | sha256sum --check
+          test "$("$binary" --version)" = 'leindex 2.2.1'
+          echo "LEINDEX_TEST_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Install pinned desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Run real engine and safety tests
+        working-directory: desktop
+        run: npm test
+      - name: Exercise real native Electron workflow with its normal sandbox
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LEINDEX_DESKTOP_TEST_SCREENSHOT="$RUNNER_TEMP/leindex-advanced-native.png"
+          xvfb-run -a -s '-screen 0 1440x900x24' npm run test:desktop
+          test -s "$LEINDEX_DESKTOP_TEST_SCREENSHOT"
+          sha256sum "$LEINDEX_DESKTOP_TEST_SCREENSHOT"
+          echo 'Verified native renderer, preload, IPC, real local engine and fixture interaction; no production release or installer executed.'
