@@ -1,0 +1,43 @@
+WEBVTT
+
+00:00:00.075 --> 00:00:05.086
+Your agent needs to change a shared
+retry policy. What else could break?
+
+00:00:06.475 --> 00:00:11.885
+Text search returns nine matches,
+including logs and documentation.
+
+00:00:12.075 --> 00:00:15.133
+Neither affected test mentions the
+policy by name.
+
+00:00:16.825 --> 00:00:19.355
+LeIndex connects search to code
+structure.
+
+00:00:20.075 --> 00:00:24.298
+Trace two functions that call it,
+through the handlers to both tests.
+
+00:00:24.298 --> 00:00:25.888
+Six affected symbols.
+
+00:00:26.075 --> 00:00:28.855
+Now your agent knows what to inspect.
+
+00:00:29.625 --> 00:00:33.019
+Using the Model Context Protocol or the
+command line,
+
+00:00:33.019 --> 00:00:35.220
+your agent requests relevant
+definitions
+
+00:00:35.220 --> 00:00:39.417
+and source instead of filling its
+limited context with every match.
+
+00:00:40.075 --> 00:00:45.027
+Find the code. Trace the change. Give
+your agent the context that matters.
