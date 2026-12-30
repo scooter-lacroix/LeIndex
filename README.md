@@ -3,27 +3,40 @@
 <img src="leindex.jpeg" alt="LeIndex" width="500"/>
 
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-blue?style=flat-square)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-Server-purple?style=flat-square)](https://modelcontextprotocol.io)
-[![Release](https://raw.githubusercontent.com/scooter-lacroix/LeIndex/badges/version-badge.svg)](https://github.com/scooter-lacroix/LeIndex/actions/workflows/release.yml)
+[![Release](https://raw.githubusercontent.com/scooter-lacroix/LeIndex/badges/version-badge.svg)](https://github.com/scooter-lacroix/LeIndex/releases/latest)
 
 </div>
 
 # LeIndex
 
-**Semantic code intelligence for humans and AI agents — a Program Dependence Graph, hybrid neural search, and 18+ structural operations behind five tools and one small daemon.**
+**Find the code a change touches, not just the lines that match.**
 
-Ask LeIndex where authentication lives, what breaks if you rename a function,
-or how the indexer resumes across phases — and get the symbols, callers, and
-source back in milliseconds, not a dump of files to read.
+LeIndex indexes a repository locally so a developer or coding agent can find a
+symbol, read its source, and see which code depends on it. Exact and semantic
+search help you find a starting point; the code graph helps you decide what to
+inspect next. Use the same tools from the CLI or an MCP client.
 
-```text
-you:     "where is request validation enforced?"
+[Project site](https://scooter-lacroix.github.io/LeIndex/) ·
+[Install](#quick-start) ·
+[MCP setup](https://scooter-lacroix.github.io/LeIndex/docs/mcp.html) ·
+[Releases](https://github.com/scooter-lacroix/LeIndex/releases)
 
-LeIndex: src/http/request_validator.rs    validate_session   (0.92)
-         src/middleware/input_guard.rs    authorize_user     (0.84)
-         callers: 3 · callees: 7 · blast radius: 12 files
+### Try a change-impact query
+
+What else could break if you change how a booking releases a seat?
+Run this in the extracted [sample project](https://scooter-lacroix.github.io/LeIndex/examples/seat-booking.zip)
+with [LeIndex v2.2.1](https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.1) on your PATH:
+
+```bash
+leindex index .
+leindex tools run leindex_analyze --set mode=impact --set symbol=release_seat
 ```
+
+The graph reports two direct callers: one for cancellations and one for expired
+holds. For an agent, those two paths are a better starting point than every
+mention of seats in the repository. [Follow the walkthrough](https://scooter-lacroix.github.io/LeIndex/docs/quickstart.html)
+to read the exact source next.
 
 ---
 
@@ -118,24 +131,16 @@ leindex tools run leindex_explore --args '{"mode":"search","query":"retry policy
 
 ---
 
-## 90%+ token savings for AI coding tools
+## Give an agent just the context it needs
 
-Standard tools burn context reading whole files to find one function. LeIndex
-returns the structured answer:
+Start with symbol lookup and use the graph to find related code. Read a targeted
+source range rather than passing whole matching files to the model. The tools
+can return different levels of detail, so the agent can start small and request
+more when it needs it.
 
-| Task | Standard tools | LeIndex | Savings |
-|------|---------------:|--------:|--------:|
-| Understand a 500-line file | ~2,000 tokens | ~380 tokens | **81%** |
-| Find all callers of a function | ~5,800 tokens | ~420 tokens | **93%** |
-| Navigate project structure | ~8,500 tokens | ~650 tokens | **92%** |
-| Cross-file symbol rename | ~12,000 tokens | ~340 tokens | **97%** |
-
-Each call is **context-aware, not atomic**: symbol lookups return callers,
-callees, data dependencies, and impact radius; file summaries return
-cross-file relationships; renames return a previewed multi-file diff. One
-LeIndex call replaces chains of `Grep → Read → Read → Read`.
-
-> Methodology: [`docs/TOOL_SUPREMACY_BENCHMARKS.md`](docs/TOOL_SUPREMACY_BENCHMARKS.md).
+For measured examples and their baselines, see the
+[benchmark methodology](docs/TOOL_SUPREMACY_BENCHMARKS.md). Results depend on
+the query and repository.
 
 ---
 
@@ -144,7 +149,7 @@ LeIndex call replaces chains of `Grep → Read → Read → Read`.
 **Install** (choose one route, then run `leindex setup` to provision neural search):
 
 Check the [latest release](https://github.com/scooter-lacroix/LeIndex/releases/latest)
-for a matching prebuilt archive. [v2.2.0](https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.0)
+for a matching prebuilt archive. [v2.2.1](https://github.com/scooter-lacroix/LeIndex/releases/tag/v2.2.1)
 ships Linux x64 and ARM64, Apple Silicon macOS, and Windows x64 archives, but
 no Intel macOS or native Windows ARM64 archive. On Windows x64, extract the
 matching ZIP, keep `bin/` and `lib/` together, and add `bin/` to your `PATH`
@@ -366,9 +371,8 @@ Codebase → Tree-sitter → PDG + TF-IDF (core, always) → neural join → hyb
 - **System One decision gate (experimental)** — pre/post-gate validation of MCP calls and search results by a local typed-decision model, off by default, fail-open
 - **Honest degradation everywhere** — direction labels on impact figures, notes when enrichment was skipped, `signature_scope` on incremental counts, freshness footers separated from machine-readable JSON
 - **5-phase analysis** — structural scan, dependency map, logic flow, critical path, synthesis; freshness-aware and incremental
-- **Dashboard** — Bun + React operational UI with project metrics and graph telemetry
-- **HTTP + WebSocket server** — `leindex serve`
-- **Flexible embedding backends** — TF-IDF, local ONNX models, or remote providers (OpenAI, Cohere)
+- **Dashboard source** — Bun + React development UI; start with the CLI or MCP for the workflows above
+- **MCP transports** — `leindex serve` for HTTP and `leindex mcp --stdio` for local clients
 - **Built in Rust** — fast, low-memory, safe concurrency
 
 ---
@@ -381,6 +385,16 @@ Codebase → Tree-sitter → PDG + TF-IDF (core, always) → neural join → hyb
 - [`CHANGELOG.md`](CHANGELOG.md) — full release history, including the v2.0.0 post-release fix rounds
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) / [`RUST_ARCHITECTURE.md`](RUST_ARCHITECTURE.md) — system design
 
+## Report an issue
+
+If a query misses a relationship or installation fails, share your release
+version, operating system, and the smallest public or synthetic reproduction
+you can make. Please omit credentials, private paths, and private source.
+[Open an issue](https://github.com/scooter-lacroix/LeIndex/issues/new/choose)
+or see the [contribution guide](CONTRIBUTING.md).
+
 ## License
 
-MIT OR Apache-2.0 — see [LICENSE](LICENSE).
+See [LICENSE](LICENSE) and the [licensing policy](LICENSING-MITNC.md) for
+material-specific terms. For a published release, refer to the notices at
+that release's tag.
