@@ -1,0 +1,144 @@
+name: Recover npm wrapper from existing release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact stable release version (for example 2.2.1)"
+        required: true
+        type: string
+      expected_commit:
+        description: "Full reviewed commit SHA to which the public release tag must peel"
+        required: true
+        type: string
+      publish:
+        description: "Publish after all checks (otherwise read-only registry + local pack review)"
+        type: boolean
+        default: false
+      allow_historical_unattested:
+        description: "Explicitly allow old tag SHA != workflow SHA without misleading npm provenance"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  SOURCE_SHA: ${{ inputs.expected_commit }}
+  REQUEST_PUBLISH: ${{ inputs.publish }}
+  ALLOW_HISTORICAL: ${{ inputs.allow_historical_unattested }}
+
+jobs:
+  plan:
+    name: Read-only recovery plan
+    if: github.repository == 'scooter-lacroix/LeIndex' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: none
+    outputs:
+      plan: ${{ steps.verify.outputs.plan }}
+      integrity: ${{ steps.verify.outputs.integrity }}
+      assets_receipt: ${{ steps.verify.outputs.assets_receipt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify offline admission and source integrity controls
+        run: python3 -B scripts/npm_recovery_test.py
+
+      - name: Verify immutable source, native assets, package and registry
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/npm-recovery-verify.sh
+
+  publish:
+    name: Explicitly requested OIDC publication
+    needs: plan
+    if: >-
+      github.repository == 'scooter-lacroix/LeIndex' && github.ref == 'refs/heads/master'
+      && inputs.publish == true
+      && (needs.plan.outputs.plan == 'publish-attested' || needs.plan.outputs.plan == 'publish-historical-unattested')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: leindex-npm-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify immutable source, native assets, package and registry
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/npm-recovery-verify.sh
+
+      - name: Require independently revalidated plan and exact publication artifact
+        if: steps.verify.outputs.plan != 'already-present'
+        env:
+          EXPECTED_PLAN: ${{ needs.plan.outputs.plan }}
+          EXPECTED_INTEGRITY: ${{ needs.plan.outputs.integrity }}
+          EXPECTED_ASSETS: ${{ needs.plan.outputs.assets_receipt }}
+          ACTUAL_PLAN: ${{ steps.verify.outputs.plan }}
+          ACTUAL_INTEGRITY: ${{ steps.verify.outputs.integrity }}
+          ACTUAL_ASSETS: ${{ steps.verify.outputs.assets_receipt }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_INTEGRITY" && test -n "$EXPECTED_ASSETS"
+          test "$ACTUAL_PLAN" = "$EXPECTED_PLAN"
+          test "$ACTUAL_INTEGRITY" = "$EXPECTED_INTEGRITY"
+          test "$ACTUAL_ASSETS" = "$EXPECTED_ASSETS"
+
+      - name: Publish exact verified tarball (OIDC only)
+        if: steps.verify.outputs.plan == 'publish-attested' || steps.verify.outputs.plan == 'publish-historical-unattested'
+        env:
+          WORK: ${{ steps.verify.outputs.work }}
+          PLAN: ${{ steps.verify.outputs.plan }}
+        run: |
+          set -euo pipefail
+          STATE=$(python3 scripts/npm_release_state.py "$VERSION")
+          test "$(python3 scripts/npm_recovery.py plan "$VERSION" "$SOURCE_SHA" "$GITHUB_SHA" "$STATE" "$REQUEST_PUBLISH" "$ALLOW_HISTORICAL")" = "$PLAN"
+          cd "$WORK"
+          # OIDC auto-provenance describes the workflow dispatch source. A recovery
+          # from an earlier immutable tag must not claim the later workflow source
+          # was the package source. Only the explicit historical input admits this.
+          if [ "$PLAN" = publish-historical-unattested ]; then
+            test "$ALLOW_HISTORICAL" = true
+            echo "Historical recovery: npm provenance intentionally absent; exact tagged source $SOURCE_SHA, reviewed workflow $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            npm publish "$WORK/leindex-mcp-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/ --provenance=false
+          else
+            test "$SOURCE_SHA" = "$GITHUB_SHA"
+            npm publish "$WORK/leindex-mcp-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+          fi
+
+      - name: Verify exact public npm tarball without re-publishing
+        if: steps.verify.outputs.plan == 'publish-attested' || steps.verify.outputs.plan == 'publish-historical-unattested'
+        env:
+          INTEGRITY: ${{ steps.verify.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          python3 scripts/npm_recovery.py published "$VERSION" "$INTEGRITY"
+          echo "Public @leindex/mcp@$VERSION latest and tarball integrity confirmed" >> "$GITHUB_STEP_SUMMARY"
