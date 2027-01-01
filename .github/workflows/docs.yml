@@ -45,7 +45,7 @@ jobs:
           # Verify the CLI binary can generate help text without errors
           cargo build --features cli --release 2>/dev/null || true
       - name: Upload documentation artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: target/doc/
   # ── Deploy documentation to GitHub Pages ──────────────────────────────
