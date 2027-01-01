@@ -99,7 +99,7 @@ jobs:
             --output ./jscpd-report
       - name: Upload jscpd report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jscpd-report
           path: ./jscpd-report/
@@ -170,7 +170,7 @@ jobs:
             || (echo "::error::Cyclomatic complexity threshold exceeded (CCN > 20)" && exit 1)
       - name: Upload complexity report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: complexity-report
           path: ./complexity-report.html
@@ -324,7 +324,7 @@ jobs:
             2>&1 | tee coverage-output.txt
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: ./coverage/
@@ -414,7 +414,7 @@ jobs:
           echo "::notice::Tech debt markers: TODO=$TODO FIXME=$FIXME HACK=$HACK XXX=$XXX Total=$TOTAL"
           echo "Tech debt markers tracked: TODO=$TODO FIXME=$FIXME HACK=$HACK XXX=$XXX Total=$TOTAL" > tech-debt-report.txt
       - name: Upload tech debt report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tech-debt-report
           path: tech-debt-report.txt
