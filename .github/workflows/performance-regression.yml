@@ -42,7 +42,7 @@ jobs:
         run: bash scripts/check-performance.sh
       - name: Upload performance report and Criterion output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leindex-performance
           path: |
